@@ -74,6 +74,11 @@ pub fn router(state: Shared) -> Router {
         .route("/{ns}/{name}/-/settings/delete", post(settings::delete_repo))
         .route("/{ns}/{name}/-/settings/members", post(settings::save_member))
         .route("/{ns}/{name}/-/settings/members/{user_id}/delete", post(settings::delete_member))
+        .route("/{ns}/{name}/-/settings/protected-environments", post(settings::save_protected_environment))
+        .route(
+            "/{ns}/{name}/-/settings/protected-environments/{id}/delete",
+            post(settings::delete_protected_environment),
+        )
         .route("/{ns}/{name}/-/settings/mirror", post(settings::save_mirror))
         .route("/{ns}/{name}/-/settings/mirror/sync", post(settings::sync_mirror))
         .route("/{ns}/{name}/-/settings/mirror/forget-host", post(settings::forget_mirror_host))
@@ -101,6 +106,11 @@ pub fn router(state: Shared) -> Router {
         .route("/api/v1/repos/{ns}/{name}/members/{user}", put(api::put_member).delete(api::delete_member))
         .route("/api/v1/repos/{ns}/{name}/variables", get(api::list_variables))
         .route("/api/v1/repos/{ns}/{name}/variables/{key}", put(api::put_variable).delete(api::delete_variable))
+        .route("/api/v1/repos/{ns}/{name}/protected_environments", get(api::list_protected_environments))
+        .route(
+            "/api/v1/repos/{ns}/{name}/protected_environments/{*env}",
+            put(api::put_protected_environment).delete(api::delete_protected_environment),
+        )
         .route("/api/v1/repos/{ns}/{name}/pipelines", post(runner_api::trigger_pipeline))
         .route("/api/v1/repos/{ns}/{name}/pipelines/{iid}", get(api::get_pipeline))
         .route("/api/v1/repos/{ns}/{name}/pipelines/{iid}/{action}", post(api::pipeline_action))
@@ -494,6 +504,8 @@ pub struct JobRow {
     pub can_play: bool,
     pub can_retry: bool,
     pub can_cancel: bool,
+    /// Why the viewer may not play or retry it (a protected environment); empty if they may.
+    pub locked: String,
 }
 
 impl JobRow {
@@ -513,7 +525,17 @@ impl JobRow {
             can_retry: matches!(j.status.as_str(), "success" | "failed" | "canceled"),
             can_cancel: matches!(j.status.as_str(), "created" | "pending" | "running" | "manual")
                 && !j.cancel_requested,
+            locked: String::new(),
         }
+    }
+
+    /// Marks the job as one `user` may not play or retry, if its environment is protected
+    /// and they are not among its deployers.
+    pub fn for_user(mut self, rules: &crate::protected::Rules, user: &User) -> Self {
+        if !self.environment.is_empty() {
+            self.locked = rules.lock(&self.environment, user.id);
+        }
+        self
     }
 
     pub fn label(&self) -> &'static str {

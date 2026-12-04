@@ -148,9 +148,10 @@ pub struct TriggerBody {
 ///
 /// A running job may call it with its `CI_JOB_TOKEN` instead: the new pipeline then
 /// remembers the job ("Started by release:gate in #9"). Such a job starts pipelines
-/// only on its own ref, as the account that started its pipeline, so it reaches no
-/// variables its own pipeline could not; and a pipeline started this way starts no
-/// more, so jobs cannot loop.
+/// only on its own ref, as the account the job runs for (who played or retried it, else
+/// who started its pipeline), so it reaches no variables its own pipeline could not and
+/// no protected environment that account may not deploy to; and a pipeline started this
+/// way starts no more, so jobs cannot loop.
 pub async fn trigger_pipeline(
     State(state): State<Shared>,
     Path((ns, name)): Path<(String, String)>,
@@ -171,7 +172,9 @@ pub async fn trigger_pipeline(
             if body.ref_name != up.ref_name {
                 return Err(bad(format!("a job token starts pipelines only on its own ref `{}`", up.ref_name)));
             }
-            let user = match up.created_by {
+            // The account the job runs for (GITLAB_USER_*): a played job's pipelines are the
+            // player's, so playing a job is no way around protected environments.
+            let user = match job.started_by.or(up.created_by) {
                 Some(id) => {
                     sqlx::query_as::<_, User>("SELECT id, email, name FROM users WHERE id = $1")
                         .bind(id)

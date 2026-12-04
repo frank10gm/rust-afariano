@@ -213,6 +213,48 @@
   </div>
 </section>
 
+<section class="settings-section" id="protected-environments">
+  <header><h2>Protected environments</h2><p>Jobs that deploy to these environments run only for their deployers: only they can run a manual job there or retry one, and an automatic one fails when the pipeline was started (in the web UI or through the API) by someone else.</p>
+    <p>Being an administrator or a maintainer is not enough: list everyone who may deploy. Pipelines started by a push or a mirror sync are not held back; who can push decides there.</p></header>
+  <div>
+    <div class="box" style="margin-bottom:18px">
+    {% if protected_envs.is_empty() %}
+      <div class="empty"><p>No protected environments: anyone with write access can deploy.</p></div>
+    {% else %}
+      <table class="t">
+        <thead><tr><th>Environment</th><th>Deployers</th><th></th></tr></thead>
+        <tbody>
+        {% for e in protected_envs %}
+          <tr>
+            <td><span class="pill">{% call ui::i("env") %}{% endcall %}{{ e.name }}</span></td>
+            <td>
+              <div class="actions" style="margin-bottom:6px">{% for d in e.deployers %}<span class="pill" title="{{ d.1 }}">{{ d.0 }}</span>{% if d.2 %}{% call ui::badge("canceled", "Disabled") %}{% endcall %}{% endif %}{% endfor %}{% if e.deployers.is_empty() %}<span class="faint">Nobody: every deployment here is refused</span>{% endif %}</div>
+              <form class="actions" method="post" action="/{{ nav.path }}/-/settings/protected-environments" style="flex-wrap:nowrap">
+                <input type="hidden" name="name" value="{{ e.name }}">
+                <input type="text" name="deployers" value="{{ e.input }}" aria-label="Deployers of {{ e.name }}" autocomplete="off" spellcheck="false" style="height:30px;min-height:30px">
+                <button class="btn sm" type="submit">Change</button>
+              </form>
+            </td>
+            <td class="r w-min"><form method="post" action="/{{ nav.path }}/-/settings/protected-environments/{{ e.id }}/delete" data-confirm="Unprotect {{ e.name }}? Anyone with write access can then deploy there."><button class="btn icon sm danger" type="submit" aria-label="Unprotect {{ e.name }}" title="Unprotect">{% call ui::i("cancel") %}{% endcall %}</button></form></td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    {% endif %}
+    </div>
+    <form class="stack" method="post" action="/{{ nav.path }}/-/settings/protected-environments">
+      <h3>Protect an environment</h3>
+      <div class="row2">
+        <label class="field"><span>Environment</span><input type="text" name="name" required placeholder="production" autocomplete="off" spellcheck="false">
+          <span class="hint">As written in <code>.gitlab-ci.yml</code>, or a pattern with <code>*</code>, like <code>review/*</code>. Saving one already listed replaces its deployers.</span></label>
+        <label class="field"><span>Deployers</span><input type="text" name="deployers" required placeholder="ana@example.com, bob@example.com" autocomplete="off" spellcheck="false">
+          <span class="hint">Account emails, comma separated. To run or retry jobs they also need write access.</span></label>
+      </div>
+      <div><button class="btn confirm" type="submit">Protect environment</button></div>
+    </form>
+  </div>
+</section>
+
 {% if user.is_admin %}
 <section class="settings-section danger">
   <header><h2>Delete repository</h2><p>Removes the repository, its pipelines and their logs. This cannot be undone.</p></header>

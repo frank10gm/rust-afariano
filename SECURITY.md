@@ -27,6 +27,33 @@ Know these before you deploy:
   write access can push to a protected branch, so its pipelines receive the
   protected variables. Give write access only to people you would trust with
   those secrets.
+- **Approvals: protected environments.** A repository can list environments (names
+  or `*` patterns) with the accounts allowed to deploy there. Only those deployers can
+  run a manual job or retry a job of such an environment; administrators and
+  maintainers are not deployers unless listed. An automatic job there fails
+  (`protected_environment`) when it would run for someone else: the person who
+  started the pipeline in the web UI or through the API, or who retried a job it waits
+  on. A pipeline a job starts with its `CI_JOB_TOKEN` counts as started by the person
+  the job runs for (who played or retried it, or retried a job it waits on, else who
+  started its pipeline). If that account has been deleted since, nobody may deploy for
+  it. Know the limits:
+  - Pipelines started by a push or a mirror sync are not held back, and branches are
+    not push-protected: anyone with write access can push a commit whose
+    `.gitlab-ci.yml` deploys from its push pipeline. Where that matters, turn *Create
+    pipelines on push* off, so pipelines start only from the web UI or the API, where
+    the check applies; for a mirror, protect the upstream's branches instead. A
+    pipeline that an automatic job of a mirror's push pipeline starts with its job
+    token has no creator either, and is not held back.
+  - The check is by environment name as written in `.gitlab-ci.yml`, which writers
+    control. Give deployment credentials to that environment only (CI/CD variables
+    with that *Environment* scope, and *Protected*), so a job that leaves out
+    `environment:` or names another one does not receive them.
+  - Playing a manual job that is not protected does not change who the automatic jobs
+    after it run for: whoever started the pipeline, as in GitLab. For an approval that
+    counts, make the deployment itself the manual job, or give the approval job the
+    same `environment`.
+  - Cancelling a job is not restricted, and cancelling one lets the `when: on_failure`
+    and `when: always` jobs after it run, still for whoever started the pipeline.
 - **Runners execute code from the repository.** Any job in `.gitlab-ci.yml`
   runs on whichever runner picks it up, with that runner's access. A runner
   registered with `--privileged` (needed for `docker:dind` services) is

@@ -17,6 +17,14 @@ cargo fmt --all
 
 CI runs the same three checks on every pull request; please run them first.
 
+The server's database tests (`crates/server/src/testdb.rs`) need a Postgres where they
+may create databases; without `RUST_AFARIANO_TEST_DATABASE_URL` they are skipped:
+
+```sh
+docker run -d --name ra-test-pg -e POSTGRES_PASSWORD=test -p 127.0.0.1:55432:5432 postgres:17-alpine
+RUST_AFARIANO_TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:55432/postgres cargo test --workspace
+```
+
 To run the server locally, copy `.env.example` to `.env`, point
 `RUST_AFARIANO_DATABASE_URL` at your Postgres, then:
 

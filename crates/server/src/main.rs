@@ -22,10 +22,13 @@ mod mirror;
 mod models;
 mod ops;
 mod pipelines;
+mod protected;
 mod push;
 mod runner_api;
 mod secrets;
 mod ssh;
+#[cfg(test)]
+mod testdb;
 mod util;
 mod web;
 

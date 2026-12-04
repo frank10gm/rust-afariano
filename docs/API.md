@@ -89,17 +89,59 @@ curl "${auth[@]}" -X POST $API/repos/devops/app/mirror/sync
 
 Values cannot be read back through the API; maintainers can see them in the web UI.
 
+## Protected environments
+
+Deployments to these environments are for the people listed, like GitLab's protected
+environments (or Jenkins' `input submitter`). *Settings → Protected environments* in the
+web UI does the same.
+
+| Call | Role | Body / answer |
+|---|---|---|
+| `GET /repos/{ns}/{name}/protected_environments` | maintain | `[{"name", "deployers": ["ana@example.com", …]}]` |
+| `PUT /repos/{ns}/{name}/protected_environments/{env}` | maintain | `{"deployers": ["ana@example.com", …]}` → `{"name", "deployers"}`; protects `{env}`, or replaces its deployers |
+| `DELETE /repos/{ns}/{name}/protected_environments/{env}` | maintain | `204`, `404` if it was not protected |
+
+`{env}` is an environment name as written in `.gitlab-ci.yml`, variables not expanded
+(`production`, `review/$CI_COMMIT_REF_SLUG`), or a pattern with `*` (`review/*`); send `/`
+as is or as `%2F`. Deployers are account emails (or ids): at least one, each an existing
+account that is not disabled. They also need *write* access to run or retry jobs.
+
+A job whose `environment` matches an entry:
+
+- **is played or retried** (`POST …/jobs/{id}/play`, `…/retry`) only by a deployer;
+  anyone else gets `403 {"message"}`, administrators and maintainers included.
+  `POST …/pipelines/{iid}/retry` is refused the same way, retrying nothing, when one of
+  the jobs it would retry is such a job.
+- **when it starts on its own** (not manual), runs only if the person it runs for is a
+  deployer; otherwise it fails with `failure_reason` `protected_environment`, with a
+  note in its log, and a deployer can retry it. The person it runs for is who played or
+  retried it; for a job that waits on a job someone retried (by `needs`, else by stage),
+  who retried; otherwise who started the pipeline in the web UI or through the API (an
+  account deleted since may deploy nowhere). Pipelines started by a push or a mirror
+  sync (`source` `push`) are not held back: who can push decides there.
+- With several matching entries, a deployer must be listed in each.
+
+A job's `GITLAB_USER_*` variables describe who played or retried it (or retried a job
+it waits on, as above), else who started or pushed its pipeline; manual jobs get
+`CI_JOB_MANUAL=true`.
+
+```sh
+curl "${auth[@]}" -X PUT $API/repos/acme/site/protected_environments/production \
+  -d '{"deployers": ["ana@example.com", "bob@example.com"]}'
+curl "${auth[@]}" -X PUT "$API/repos/acme/site/protected_environments/review%2F*" -d '{"deployers": ["ana@example.com"]}'
+```
+
 ## Pipelines and jobs
 
 | Call | Role | Body / answer |
 |---|---|---|
 | `POST /repos/{ns}/{name}/pipelines` | write | `{"ref", "variables"?: [{"key", "value", "secret"?}]}` → `201 {"iid", "web_url"}`; `"secret": true` (a single line of 8 characters or more) hides the value in the web pipeline list and masks it in job logs |
 | `GET /repos/{ns}/{name}/pipelines/{iid}` | read | pipeline |
-| `POST /repos/{ns}/{name}/pipelines/{iid}/retry` | write | retries failed and canceled jobs → pipeline |
+| `POST /repos/{ns}/{name}/pipelines/{iid}/retry` | write | retries failed and canceled jobs → pipeline; `403` if one deploys to a protected environment the caller may not deploy to |
 | `POST /repos/{ns}/{name}/pipelines/{iid}/cancel` | write | → pipeline |
 | `GET /repos/{ns}/{name}/jobs/{id}/log` | read | plain text, colours removed; header `X-Job-Status` |
-| `POST /repos/{ns}/{name}/jobs/{id}/play` | write | starts a manual job → job |
-| `POST /repos/{ns}/{name}/jobs/{id}/retry` | write | → the new job |
+| `POST /repos/{ns}/{name}/jobs/{id}/play` | write | starts a manual job → job; protected environment: deployers only (`403`) |
+| `POST /repos/{ns}/{name}/jobs/{id}/retry` | write | → the new job; protected environment: deployers only (`403`) |
 | `POST /repos/{ns}/{name}/jobs/{id}/cancel` | write | → job |
 
 A pipeline is `{"iid", "status", "ref", "sha", "source", "error", "web_url",
@@ -107,11 +149,17 @@ A pipeline is `{"iid", "status", "ref", "sha", "source", "error", "web_url",
 "environment", "failure_reason", "web_url"}]}`; a job answer is `{"id", "name", "status", "web_url"}`.
 `started_by_job` is `{"id", "name", "pipeline_iid"}` for a pipeline a job started with
 its job token, else `null`; `started_pipelines` lists the `iid`s its own jobs started.
+A job's `failure_reason` is `null` or, among others, `outdated_deployment` or
+`protected_environment`: the job did not run (*Prevent outdated deployment jobs*, or
+*Protected environments* above).
 
 **From a job.** A job can start a pipeline with `Authorization: Bearer $CI_JOB_TOKEN`
 instead of a personal access token, and read its repository's pipelines the same way.
-The new pipeline has `source` `api`, runs as the account that started the job's
-pipeline, and its pages say *Started by `<job>` in #`<iid>`*. The token works only while
+The new pipeline has `source` `api`, runs as the account the job runs for (who played or
+retried it, or retried a job it waits on, else who started the job's pipeline; none for a
+job of a push pipeline from a mirror), and its pages say *Started by `<job>` in #`<iid>`*. Protected environments treat
+that account as the pipeline's creator, so a job started by someone who may not deploy
+does not deploy through a pipeline it starts. The token works only while
 the job runs and only for its own repository; it starts pipelines only on the job's own
 `ref` (`400` otherwise), so they see no variables the job's pipeline could not, and a
 pipeline started this way cannot start another (`400`), so jobs cannot loop. A typical

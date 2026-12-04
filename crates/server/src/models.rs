@@ -142,6 +142,10 @@ pub struct Job {
     pub failure_reason: Option<String>,
     pub log_size: i64,
     pub retried: bool,
+    /// The job this one retries.
+    pub retry_of: Option<i64>,
+    /// Who played (manual job) or retried it, or whose retry of an earlier job brought it
+    /// back while it deploys to a protected environment. The job runs for them.
     pub started_by: Option<i64>,
     pub created_at: DateTime<Utc>,
     pub queued_at: Option<DateTime<Utc>>,
@@ -152,7 +156,7 @@ pub struct Job {
 
 pub const JOB_COLS: &str = "id, pipeline_id, repo_id, name, stage, stage_idx, status, \"when\", allow_failure, needs, tags, \
      resource_group, environment, spec, runner_id, cancel_requested, exit_code, failure_reason, log_size, retried, \
-     started_by, created_at, queued_at, started_at, finished_at, updated_at";
+     retry_of, started_by, created_at, queued_at, started_at, finished_at, updated_at";
 
 impl Job {
     pub fn is_terminal(&self) -> bool {

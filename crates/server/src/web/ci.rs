@@ -25,6 +25,7 @@ use crate::models::{
     JOB_COLS, Job, PIPELINE_COLS, Pipeline, PipelineVar, RUNNER_COLS, Repo, Runner, User, is_terminal,
 };
 use crate::pipelines::{self, CI_FILE, Created, NewPipeline};
+use crate::protected::{self, Actor};
 use crate::util::ago;
 
 #[derive(Template)]
@@ -324,6 +325,8 @@ struct PipelinePage {
     created_at: String,
     can_cancel: bool,
     can_retry: bool,
+    /// Why the viewer may not retry the failed jobs (one deploys to a protected environment).
+    retry_locked: String,
     live: LiveUrl,
 }
 
@@ -354,16 +357,30 @@ pub async fn pipeline(
     let names = user_names(&state, p.created_by.into_iter()).await?;
     let mut row = PipelineRow::new(&p, &rp, p.created_by.and_then(|id| names.get(&id)).map(String::as_str));
     super::attach_links(&state, std::slice::from_mut(&mut row)).await?;
+    let rules = protected::Rules::load(&state.db, repo.id).await?;
     let mut stages: Vec<StageCol> = Vec::new();
     for (idx, stage) in p.stages.iter().enumerate() {
-        let col: Vec<JobRow> =
-            jobs.iter().filter(|j| j.stage_idx as usize == idx).map(|j| JobRow::new(j, &rp)).collect();
+        let col: Vec<JobRow> = jobs
+            .iter()
+            .filter(|j| j.stage_idx as usize == idx)
+            .map(|j| JobRow::new(j, &rp).for_user(&rules, &user))
+            .collect();
         if !col.is_empty() {
             stages.push(StageCol { name: stage.clone(), jobs: col });
         }
     }
     let can_cancel = jobs.iter().any(|j| matches!(j.status.as_str(), "created" | "pending" | "running" | "manual"));
-    let can_retry = jobs.iter().any(|j| matches!(j.status.as_str(), "failed" | "canceled"));
+    let retryable: Vec<&Job> = jobs.iter().filter(|j| matches!(j.status.as_str(), "failed" | "canceled")).collect();
+    let can_retry = !retryable.is_empty();
+    let retry_locked = retryable
+        .iter()
+        .find_map(|j| {
+            let env = j.environment.as_deref()?;
+            rules.refusing(env, user.id).map(|_| {
+                format!("{} deploys to the protected environment {env}: only its deployers can retry it.", j.name)
+            })
+        })
+        .unwrap_or_default();
     render(PipelinePage {
         user,
         nav: RepoNav::new(&repo, role, "pipelines"),
@@ -375,6 +392,7 @@ pub async fn pipeline(
         stages,
         can_cancel,
         can_retry,
+        retry_locked,
         live,
     })
 }
@@ -388,7 +406,11 @@ pub async fn pipeline_action(
     let p = load_pipeline(&state, &repo, iid).await?;
     match action.as_str() {
         "cancel" => pipelines::cancel_pipeline(&state, p.id).await?,
-        "retry" => pipelines::retry_pipeline(&state, p.id, &user).await?,
+        "retry" => {
+            let jobs = pipelines::retryable_jobs(&state, p.id).await?;
+            protected::require_pipeline_retry(&state, repo.id, &jobs, &user).await?;
+            pipelines::retry_pipeline(&state, p.id, &user).await?
+        }
         _ => return Err(AppError::NotFound),
     }
     Ok(Redirect::to(&format!("/{}/-/pipelines/{iid}", repo.path())).into_response())
@@ -412,6 +434,9 @@ struct JobPage {
     raw_url: String,
     retried_from: String,
     cancel_requested: bool,
+    /// "Played by", "Retried by", … and who, when someone did; else empty.
+    actor_label: &'static str,
+    actor: String,
     live: LiveUrl,
 }
 
@@ -446,6 +471,16 @@ pub async fn job(
     };
     let retried_from: Option<i64> =
         sqlx::query_scalar("SELECT id FROM jobs WHERE retry_of = $1").bind(job.id).fetch_optional(&state.db).await?;
+    let (actor_label, actor) = match job.started_by {
+        Some(id) => {
+            let names = user_names(&state, std::iter::once(id)).await?;
+            let who = names.get(&id).cloned().unwrap_or_default();
+            (Actor::of_started(job.retry_of, &job.when).label(), who)
+        }
+        None => ("", String::new()),
+    };
+    let rules = protected::Rules::load(&state.db, repo.id).await?;
+    let row = JobRow::new(&job, &rp).for_user(&rules, &user);
     let spec = &job.spec.0;
     render(JobPage {
         user,
@@ -465,7 +500,9 @@ pub async fn job(
         raw_url: format!("/{rp}/-/jobs/{}/raw", job.id),
         retried_from: retried_from.map(|n| format!("/{rp}/-/jobs/{n}")).unwrap_or_default(),
         cancel_requested: job.cancel_requested && job.status == "running",
-        job: JobRow::new(&job, &rp),
+        actor_label: if actor.is_empty() { "" } else { actor_label },
+        actor,
+        job: row,
         live,
     })
 }
@@ -507,6 +544,9 @@ pub async fn job_action(
 ) -> AppResult<Response> {
     let (repo, _) = load_repo(&state, &user, &ns, &name, Role::Write).await?;
     let job = load_job(&state, &repo, id).await?;
+    if matches!(action.as_str(), "play" | "retry") {
+        protected::require_deployer(&state, &job, &user).await?;
+    }
     let target = match action.as_str() {
         "play" => {
             pipelines::play_job(&state, &job, &user).await?;

@@ -20,7 +20,7 @@
     </div>
   </div>
   <div class="actions">
-    {% if nav.can_write() && can_retry %}<form method="post" action="{{ p.url }}/retry"><button class="btn" type="submit">{% call ui::i("retry") %}{% endcall %}Retry failed jobs</button></form>{% endif %}
+    {% if nav.can_write() && can_retry %}{% if retry_locked.is_empty() %}<form method="post" action="{{ p.url }}/retry"><button class="btn" type="submit">{% call ui::i("retry") %}{% endcall %}Retry failed jobs</button></form>{% else %}<button class="btn" type="button" disabled title="{{ retry_locked }}">{% call ui::i("retry") %}{% endcall %}Retry failed jobs</button>{% endif %}{% endif %}
     {% if nav.can_write() && can_cancel %}<form method="post" action="{{ p.url }}/cancel" data-confirm="Cancel every unfinished job of this pipeline?"><button class="btn danger" type="submit">{% call ui::i("cancel") %}{% endcall %}Cancel pipeline</button></form>{% endif %}
   </div>
 </div>
@@ -38,8 +38,8 @@
         <span class="st" title="{{ j.label() }}">{% call ui::icon(j.vis) %}{% endcall %}</span>
         <a class="name" href="{{ j.url }}" title="{{ j.name }}: {{ j.label() }}">{{ j.name }}</a>
         {% if !j.duration.is_empty() %}<span class="dur"{% if let Some(s) = j.elapsed %} data-elapsed="{{ s }}"{% endif %}>{{ j.duration }}</span>{% endif %}
-        {% if nav.can_write() && j.can_play %}<form method="post" action="{{ j.url }}/play"><button class="btn icon sm" type="submit" title="Run {{ j.name }}" aria-label="Run {{ j.name }}">{% call ui::i("play") %}{% endcall %}</button></form>{% endif %}
-        {% if nav.can_write() && j.can_retry && j.status != "success" %}<form method="post" action="{{ j.url }}/retry"><button class="btn icon sm" type="submit" title="Retry {{ j.name }}" aria-label="Retry {{ j.name }}">{% call ui::i("retry") %}{% endcall %}</button></form>{% endif %}
+        {% if nav.can_write() && j.can_play && j.locked.is_empty() %}<form method="post" action="{{ j.url }}/play"><button class="btn icon sm" type="submit" title="Run {{ j.name }}" aria-label="Run {{ j.name }}">{% call ui::i("play") %}{% endcall %}</button></form>{% endif %}
+        {% if nav.can_write() && j.can_retry && j.status != "success" && j.locked.is_empty() %}<form method="post" action="{{ j.url }}/retry"><button class="btn icon sm" type="submit" title="Retry {{ j.name }}" aria-label="Retry {{ j.name }}">{% call ui::i("retry") %}{% endcall %}</button></form>{% endif %}
       </div>
     {% endfor %}
     </div>

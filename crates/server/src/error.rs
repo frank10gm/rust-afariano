@@ -9,6 +9,9 @@ pub enum AppError {
     NotFound,
     #[error("forbidden")]
     Forbidden,
+    /// Refused with a reason worth showing (`403`), e.g. a protected environment.
+    #[error("{0}")]
+    Denied(String),
     #[error("{0}")]
     BadRequest(String),
     /// Git over HTTPS without (valid) credentials: asks the client for them.
@@ -56,6 +59,7 @@ impl IntoResponse for AppError {
         let (status, msg) = match &self {
             Self::NotFound => (StatusCode::NOT_FOUND, "Not found".to_string()),
             Self::Forbidden => (StatusCode::FORBIDDEN, "Forbidden".to_string()),
+            Self::Denied(m) => (StatusCode::FORBIDDEN, m.clone()),
             Self::BadRequest(m) => (StatusCode::BAD_REQUEST, m.clone()),
             Self::BadGateway(m) => (StatusCode::BAD_GATEWAY, m.clone()),
             Self::Unauthorized => (StatusCode::UNAUTHORIZED, "Unauthorized".to_string()),

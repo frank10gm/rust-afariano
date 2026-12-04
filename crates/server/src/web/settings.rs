@@ -358,6 +358,16 @@ struct Candidate {
     label: String,
 }
 
+/// Settings → Protected environments: one entry.
+struct ProtectedRow {
+    id: i64,
+    name: String,
+    /// `(label, email, disabled)` of each deployer.
+    deployers: Vec<(String, String, bool)>,
+    /// The deployers' emails, to edit the list in place.
+    input: String,
+}
+
 /// Settings → Mirror of a pull mirror.
 pub(super) struct MirrorView {
     url: String,
@@ -421,6 +431,7 @@ struct RepoSettingsPage {
     candidates: Vec<Candidate>,
     roles: [Role; 3],
     mirror: Option<MirrorView>,
+    protected_envs: Vec<ProtectedRow>,
     error: String,
     notice: String,
 }
@@ -468,9 +479,20 @@ async fn settings_page(state: &Shared, user: User, repo: Repo, error: String, no
     .await?;
     let refs = state.git(repo.id).refs().await?;
     let mirror = MirrorView::load(state, &repo).await?;
+    let protected_envs = crate::protected::list(state, repo.id)
+        .await?
+        .into_iter()
+        .map(|e| ProtectedRow {
+            id: e.id,
+            input: e.deployers.iter().map(|d| d.email.as_str()).collect::<Vec<_>>().join(", "),
+            deployers: e.deployers.iter().map(|d| (d.display().to_string(), d.email.clone(), d.disabled)).collect(),
+            name: e.name,
+        })
+        .collect();
     render(RepoSettingsPage {
         user,
         mirror,
+        protected_envs,
         nav: RepoNav::new(&repo, Role::Maintain, "settings"),
         members,
         candidates,
@@ -664,6 +686,53 @@ async fn after_member_change(state: &Shared, user: User, repo: Repo, notice: Str
         Some(_) => Ok(Redirect::to(&format!("/{}", repo.path())).into_response()),
         None => Ok(Redirect::to("/").into_response()),
     }
+}
+
+// ---------------------------------------------------------------- protected environments
+
+#[derive(Deserialize)]
+pub struct ProtectedForm {
+    name: String,
+    #[serde(default)]
+    deployers: String,
+}
+
+/// Protects an environment, or replaces the deployers of a protected one.
+pub async fn save_protected_environment(
+    State(state): State<Shared>,
+    CurrentUser(user): CurrentUser,
+    Path((ns, name)): Path<(String, String)>,
+    Form(f): Form<ProtectedForm>,
+) -> AppResult<Response> {
+    let (repo, _) = load_repo(&state, &user, &ns, &name, Role::Maintain).await?;
+    let env = match crate::protected::clean_name(&f.name) {
+        Ok(env) => env,
+        Err(e) => return settings_page(&state, user, repo, e.into(), String::new()).await,
+    };
+    let logins = crate::protected::split_logins(&f.deployers);
+    let ids = match crate::protected::resolve_deployers(&state, logins).await? {
+        Ok(ids) => ids,
+        Err(e) => return settings_page(&state, user, repo, e, String::new()).await,
+    };
+    crate::protected::save(&state, repo.id, &env, &ids).await?;
+    tracing::info!(repo = %repo.path(), environment = %env, deployers = ids.len(), by = %user.email, "protected environment saved");
+    let notice = match ids.len() {
+        1 => format!("{env} is protected: 1 deployer."),
+        n => format!("{env} is protected: {n} deployers."),
+    };
+    settings_page(&state, user, repo, String::new(), notice).await
+}
+
+pub async fn delete_protected_environment(
+    State(state): State<Shared>,
+    CurrentUser(user): CurrentUser,
+    Path((ns, name, id)): Path<(String, String, i64)>,
+) -> AppResult<Response> {
+    let (repo, _) = load_repo(&state, &user, &ns, &name, Role::Maintain).await?;
+    if let Some(env) = crate::protected::remove_id(&state, repo.id, id).await? {
+        tracing::info!(repo = %repo.path(), environment = %env, by = %user.email, "protected environment removed");
+    }
+    Ok(Redirect::to(&format!("/{}/-/settings#protected-environments", repo.path())).into_response())
 }
 
 // ---------------------------------------------------------------- mirror

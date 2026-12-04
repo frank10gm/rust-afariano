@@ -4,6 +4,39 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Protected environments, like GitLab's (or a Jenkins `input` step with `submitter`):
+  in *Settings → Protected environments* (API `…/protected_environments`), list
+  environment names or `*` patterns with the accounts that may deploy there. Only those
+  deployers can run a manual job or retry a job deploying there (others get `403`, and
+  the buttons are disabled), administrators and maintainers included. An automatic job
+  deploying there fails with `protected_environment`, and a note in its log, when the
+  pipeline was started in the web UI or through the API by someone else, or when
+  someone else retried a job it waits on. Pipelines started by a push or a mirror sync
+  are not held back.
+- `CI_JOB_MANUAL=true` in manual jobs.
+- The job page shows who played or retried a job.
+
+### Changed
+
+- `GITLAB_USER_ID`, `GITLAB_USER_EMAIL`, `GITLAB_USER_LOGIN` and `GITLAB_USER_NAME`
+  describe who played or retried a job, as in GitLab, and for an automatic job waiting
+  on a retried one, who retried it; other jobs still see who started the pipeline.
+- A pipeline a job starts with its `CI_JOB_TOKEN` runs as the account the job runs for:
+  who played or retried it (or retried a job it waits on), else (as before) who started
+  the job's pipeline.
+
+### Upgrading
+
+Migration 7 adds the tables `protected_environments` and
+`protected_environment_deployers`; nothing existing changes, and a repository without
+protected environments behaves as before. To roll back:
+`DROP TABLE protected_environment_deployers, protected_environments;
+DELETE FROM _sqlx_migrations WHERE version = 7;`
+
 ## [0.8.0] - 2026-11-10
 
 ### Added

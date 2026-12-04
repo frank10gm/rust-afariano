@@ -20,7 +20,7 @@ use crate::error::{AppError, AppResult};
 use crate::models::{Job, RUNNER_COLS, Runner, User};
 use crate::util::{b64url, ct_eq, hash_token, new_token, sha256};
 
-const SESSION_COOKIE: &str = "rf_session";
+pub(crate) const SESSION_COOKIE: &str = "rf_session";
 const STATE_COOKIE: &str = "rf_login_state";
 const VERIFIER_COOKIE: &str = "rf_login_verifier";
 const NONCE_COOKIE: &str = "rf_login_nonce";

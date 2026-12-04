@@ -277,6 +277,28 @@ fn decide(job: &Job, jobs: &[Job], status: &HashMap<i64, String>) -> Option<&'st
     })
 }
 
+/// The jobs that wait on job `root_id`, directly or through other jobs: by `needs`, or by
+/// stage for jobs without `needs` (as [`decide`] reads them).
+fn waiting_on(jobs: &[Job], root_id: i64) -> Vec<&Job> {
+    let mut found: Vec<&Job> = jobs.iter().filter(|j| j.id == root_id).collect();
+    let mut i = 0;
+    while i < found.len() {
+        let dep = found[i];
+        for j in jobs {
+            let waits = match &j.needs {
+                Some(needs) => needs.contains(&dep.name),
+                None => dep.stage_idx < j.stage_idx,
+            };
+            if waits && !found.iter().any(|f| f.id == j.id) {
+                found.push(j);
+            }
+        }
+        i += 1;
+    }
+    found.retain(|j| j.id != root_id);
+    found
+}
+
 fn pipeline_status(jobs: &[Job], status: &HashMap<i64, String>) -> &'static str {
     let st = |j: &Job| status[&j.id].as_str();
     if jobs.is_empty() {
@@ -382,7 +404,8 @@ pub async fn assign(state: &AppState, runner: &Runner) -> anyhow::Result<Option<
     let token = new_token(proto::JOB_TOKEN_PREFIX);
     let mut tx = state.db.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(7378656970)").execute(&mut *tx).await?;
-    let mut outdated: Vec<(i64, i64, String)> = Vec::new();
+    // Jobs failed instead of handed out: (job, pipeline, failure reason, note for the log).
+    let mut refused: Vec<(i64, i64, &'static str, String)> = Vec::new();
     let job_id = loop {
         let job_id: Option<i64> = sqlx::query_scalar(
             "SELECT j.id FROM jobs j WHERE j.status = 'pending' AND j.tags <@ $1::text[] \
@@ -396,27 +419,36 @@ pub async fn assign(state: &AppState, runner: &Runner) -> anyhow::Result<Option<
         .fetch_optional(&mut *tx)
         .await?;
         let Some(job_id) = job_id else { break None };
-        match newer_deployment(&mut tx, job_id).await? {
+        let refusal = match crate::protected::handout_refusal(&mut tx, job_id).await? {
+            Some(note) => Some((crate::protected::FAILURE_REASON, note)),
+            None => newer_deployment(&mut tx, job_id).await?.map(|note| ("outdated_deployment", note)),
+        };
+        match refusal {
             None => break Some(job_id),
-            Some(note) => {
+            Some((reason, note)) => {
                 let pipeline_id: i64 = sqlx::query_scalar(
-                    "UPDATE jobs SET status = 'failed', failure_reason = 'outdated_deployment', finished_at = now(), \
+                    "UPDATE jobs SET status = 'failed', failure_reason = $2, finished_at = now(), \
                      updated_at = now() WHERE id = $1 RETURNING pipeline_id",
                 )
                 .bind(job_id)
+                .bind(reason)
                 .fetch_one(&mut *tx)
                 .await?;
-                outdated.push((job_id, pipeline_id, note));
+                refused.push((job_id, pipeline_id, reason, note));
             }
         }
     };
-    if !outdated.is_empty() {
+    if !refused.is_empty() {
         // Committed before telling anyone, so the failures are what they read.
         tx.commit().await?;
-        for (id, pipeline_id, note) in outdated {
+        for (id, pipeline_id, reason, note) in refused {
             state.logs.note(id, &note).await;
             state.logs.end(id);
-            tracing::info!(job = id, "outdated deployment job not run");
+            if reason == crate::protected::FAILURE_REASON {
+                tracing::info!(job = id, "job for a protected environment not run: not a deployer");
+            } else {
+                tracing::info!(job = id, "outdated deployment job not run");
+            }
             advance(state, pipeline_id).await?;
         }
         // Start over: the job picked last is still free to take.
@@ -533,7 +565,8 @@ fn put(map: &mut BTreeMap<String, proto::Variable>, key: &str, value: impl Into<
 async fn job_spec(state: &AppState, job: &Job, runner: &Runner, token: &str) -> anyhow::Result<proto::JobSpec> {
     let pipeline = get_pipeline(state, job.pipeline_id).await?;
     let repo = state.repo_by_id(job.repo_id).await?;
-    let user = match pipeline.created_by {
+    // GITLAB_USER_*: who played or retried the job, else who started the pipeline.
+    let user = match job.started_by.or(pipeline.created_by) {
         Some(id) => {
             sqlx::query_as::<_, User>("SELECT id, email, name FROM users WHERE id = $1")
                 .bind(id)
@@ -571,6 +604,9 @@ async fn job_spec(state: &AppState, job: &Job, runner: &Runner, token: &str) -> 
     put(&mut vars, "CI_JOB_NAME_SLUG", ref_slug(&job.name));
     put(&mut vars, "CI_JOB_STAGE", &job.stage);
     put(&mut vars, "CI_JOB_URL", &job_url);
+    if job.when == "manual" {
+        put(&mut vars, "CI_JOB_MANUAL", "true");
+    }
     put(&mut vars, "CI_JOB_STARTED_AT", chrono::Utc::now().to_rfc3339());
     put(&mut vars, "CI_NODE_TOTAL", "1");
     put(&mut vars, "CI_RUNNER_ID", runner.id.to_string());
@@ -774,19 +810,42 @@ pub async fn retry_job(state: &AppState, job: &Job, user: &User) -> anyhow::Resu
     .bind(job.stage_idx)
     .execute(&mut *tx)
     .await?;
+    // The automatic jobs waiting on this one (brought back from skipped, or still waiting)
+    // run for the person who retried, like the retry itself: whether they run is now up to
+    // it. So a retry deploys to a protected environment, directly or through a pipeline a
+    // job starts with its token, only for a deployer, whenever it happens. Manual jobs wait
+    // for whoever plays them.
+    let jobs = load_jobs(&mut tx, job.pipeline_id).await?;
+    let theirs: Vec<i64> = waiting_on(&jobs, new_id)
+        .into_iter()
+        .filter(|j| j.status == "created" && j.when != "manual")
+        .map(|j| j.id)
+        .collect();
+    if !theirs.is_empty() {
+        sqlx::query("UPDATE jobs SET started_by = $2 WHERE id = ANY($1)")
+            .bind(&theirs)
+            .bind(user.id)
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
     state.jobs_ready.notify_waiters();
     advance(state, job.pipeline_id).await?;
     Ok(new_id)
 }
 
-pub async fn retry_pipeline(state: &AppState, pipeline_id: i64, user: &User) -> anyhow::Result<()> {
-    let jobs = sqlx::query_as::<_, Job>(sql!(
+/// The jobs `retry_pipeline` retries: failed and canceled ones.
+pub async fn retryable_jobs(state: &AppState, pipeline_id: i64) -> sqlx::Result<Vec<Job>> {
+    sqlx::query_as::<_, Job>(sql!(
         "SELECT {JOB_COLS} FROM jobs WHERE pipeline_id = $1 AND NOT retried AND status IN ('failed','canceled') ORDER BY id"
     ))
     .bind(pipeline_id)
     .fetch_all(&state.db)
-    .await?;
+    .await
+}
+
+pub async fn retry_pipeline(state: &AppState, pipeline_id: i64, user: &User) -> anyhow::Result<()> {
+    let jobs = retryable_jobs(state, pipeline_id).await?;
     for job in &jobs {
         retry_job(state, job, user).await?;
     }

@@ -51,7 +51,8 @@ Git hosting + CI pipelines, nothing else. Target: the server stays under
   web page, git service (HTTP and SSH) and API call checks it (`access.rs`). No
   role answers 404, like a missing repository, so names cannot be probed; too low
   a role answers 403. Pushing needs `write`, settings, variables and members
-  `maintain`; creating and deleting repositories is for administrators.
+  `maintain`; creating and deleting repositories is for administrators. Jobs of a
+  protected environment also need the person to be one of its deployers (below).
 - Runners: `rfr_…` token shown once when the runner is created (admins only).
 - All tokens are stored as SHA-256. CI/CD variable values are stored encrypted
   with AES-256-GCM (`enc:v1:` + base64(nonce ‖ ciphertext)).
@@ -115,6 +116,31 @@ Job statuses: `created` (waiting on deps) → `pending` (runner may take it) →
   pipeline already succeeded on that environment, the job fails with
   `outdated_deployment` and a note in its log instead. Retried jobs are exempt
   (rollback); environment names with `$` (review apps) are not compared.
+- Protected environments (`protected.rs`, GitLab's, a minimal subset): per repository,
+  `protected_environments (repo_id, name)` (a name or a `*` pattern) and
+  `protected_environment_deployers (environment_id, user_id)`. A job's `environment`
+  (the raw name from the YAML, variables not expanded, as stored in `jobs.environment`)
+  is protected when an entry matches; a person may deploy there when every matching
+  entry lists them and their account is not disabled. No role is enough on its own.
+  - Play and retry (web and API): deployers only, else `403` with the reason; a
+    pipeline retry is refused as a whole when one of its failed or canceled jobs is
+    protected for the caller. Buttons are disabled (job page) or hidden (graph).
+  - Hand-out (`assign`, before the outdated-deployment check): the job runs for
+    `jobs.started_by` (who played or retried it) or, for pipelines with `source`
+    `web`/`api`, `pipelines.created_by`; if that person may not deploy, the job fails
+    with `protected_environment` and a note in its log. Push and mirror pipelines'
+    automatic jobs run for nobody and pass, and so do those of a pipeline their jobs
+    start with a job token; a `web`/`api` pipeline with neither `created_by` (account
+    deleted) nor `parent_job_id` runs for a deleted account, which deploys nowhere.
+  - A retry sets `started_by` of every automatic job waiting on the retried one (by
+    `needs`, else by stage; brought back from skipped or still `created`) to who
+    retried, so a retry by a non-deployer deploys neither for the pipeline's creator nor
+    through a pipeline such a job starts. Playing a manual job changes only its own
+    `started_by`, as in GitLab.
+  - A job-token pipeline's `created_by` is the job's `started_by`, else its pipeline's
+    creator.
+  - `GITLAB_USER_*` describe `started_by`, else the pipeline's creator; jobs with
+    `when: manual` get `CI_JOB_MANUAL=true`.
 - Each pipeline's commit is kept as `refs/pipelines/<id>` (`transfer.hideRefs`:
   never advertised, never pushable; `uploadpack.allowTipSHA1InWant`), so runners
   and retries still fetch it after a force push.

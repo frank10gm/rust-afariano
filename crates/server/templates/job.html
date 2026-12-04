@@ -18,19 +18,20 @@
     </div>
   </div>
   <div class="actions">
-    {% if nav.can_write() && job.can_play %}<form method="post" action="{{ job.url }}/play"><button class="btn confirm" type="submit">{% call ui::i("play") %}{% endcall %}Run job</button></form>{% endif %}
-    {% if nav.can_write() && job.can_retry %}<form method="post" action="{{ job.url }}/retry"><button class="btn" type="submit">{% call ui::i("retry") %}{% endcall %}Retry</button></form>{% endif %}
+    {% if nav.can_write() && job.can_play %}{% if job.locked.is_empty() %}<form method="post" action="{{ job.url }}/play"><button class="btn confirm" type="submit">{% call ui::i("play") %}{% endcall %}Run job</button></form>{% else %}<button class="btn" type="button" disabled title="{{ job.locked }}">{% call ui::i("play") %}{% endcall %}Run job</button>{% endif %}{% endif %}
+    {% if nav.can_write() && job.can_retry %}{% if job.locked.is_empty() %}<form method="post" action="{{ job.url }}/retry"><button class="btn" type="submit">{% call ui::i("retry") %}{% endcall %}Retry</button></form>{% else %}<button class="btn" type="button" disabled title="{{ job.locked }}">{% call ui::i("retry") %}{% endcall %}Retry</button>{% endif %}{% endif %}
     {% if nav.can_write() && job.can_cancel %}<form method="post" action="{{ job.url }}/cancel"><button class="btn danger" type="submit">{% call ui::i("cancel") %}{% endcall %}Cancel</button></form>{% endif %}
   </div>
 </div>
 {% if cancel_requested %}<div class="alert info">{% call ui::icon("pending") %}{% endcall %}<div>Cancel requested. The runner stops the job at its next check-in.</div></div>{% endif %}
+{% if nav.can_write() && (job.can_play || job.can_retry) && !job.locked.is_empty() %}<div class="alert info">{% call ui::icon("warning") %}{% endcall %}<div>{{ job.locked }}</div></div>{% endif %}
 {% if !retried_from.is_empty() %}<div class="alert info">{% call ui::icon("skipped") %}{% endcall %}<div>This job was retried. <a href="{{ retried_from }}">Open the newer run</a>.</div></div>{% endif %}
 </div>
 <div class="job-layout">
   {#- The log streams on its own; when the job turns into another kind of page, it reloads. #}
   <div id="live-job-main" data-live-key="{% if job.status == "manual" %}manual{% else if job.status == "skipped" %}skipped{% else %}log{% endif %}">
   {% if job.status == "manual" %}
-    <div class="box"><div class="empty"><h2>Manual job</h2><p>It starts only when someone runs it.</p>{% if nav.can_write() && job.can_play %}<form method="post" action="{{ job.url }}/play"><button class="btn confirm" type="submit">{% call ui::i("play") %}{% endcall %}Run job</button></form>{% endif %}</div></div>
+    <div class="box"><div class="empty"><h2>Manual job</h2><p>It starts only when someone runs it.</p>{% if nav.can_write() && job.can_play && job.locked.is_empty() %}<form method="post" action="{{ job.url }}/play"><button class="btn confirm" type="submit">{% call ui::i("play") %}{% endcall %}Run job</button></form>{% endif %}</div></div>
   {% else if job.status == "skipped" %}
     <div class="box"><div class="empty"><h2>Skipped</h2><p>An earlier job failed, or this job's rules did not apply.</p></div></div>
   {% else %}
@@ -50,6 +51,7 @@
       {% if !job.duration.is_empty() %}<dt>Duration</dt><dd{% if let Some(s) = job.elapsed %} data-elapsed="{{ s }}"{% endif %}>{{ job.duration }}</dd>{% endif %}
       {% if !queued_for.is_empty() %}<dt>Queued</dt><dd>{{ queued_for }}</dd>{% endif %}
       <dt>Created</dt><dd>{{ created }}</dd>
+      {% if !actor.is_empty() %}<dt>{{ actor_label }}</dt><dd>{{ actor }}</dd>{% endif %}
       {% if !started.is_empty() %}<dt>Started</dt><dd>{{ started }}</dd>{% endif %}
       {% if !exit_code.is_empty() %}<dt>Exit code</dt><dd>{{ exit_code }}</dd>{% endif %}
       {% if !runner.is_empty() %}<dt>Runner</dt><dd>{{ runner }}</dd>{% endif %}

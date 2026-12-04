@@ -37,6 +37,10 @@ whole service had to fit in 200 MB. It now runs there, next to other apps.
   outgoing HTTPS requests, so a Mac mini behind a home router works fine.
 - **Proper secrets.** CI/CD variables can be file, protected, masked and
   environment-scoped, like GitLab's, and are encrypted at rest (AES-256-GCM).
+- **Approvals that name people.** Protected environments: only the accounts you list
+  can run or retry a deployment to `production` (being an administrator is not enough),
+  and the job knows who ran it (`GITLAB_USER_*`), like GitLab's protected environments
+  or a Jenkins `input` step with `submitter`.
 - **Sign in your way.** Local accounts with passwords, single sign-on through any
   OpenID Connect provider (Keycloak, Authentik, Authelia, Zitadel, Google…), or both.
 - **A UI that feels familiar.** Code browser, commits and diffs, pipeline graph, live
@@ -155,7 +159,9 @@ silently doing something else.
 | `when: on_success / on_failure / always / manual / never` | |
 | `allow_failure`, `timeout`, `tags` | `retry` and `interruptible` are accepted but have no effect yet |
 | `environment` (name, url), `resource_group`, GitLab's *Prevent outdated deployment jobs* | |
-| Predefined `CI_*` variables, `CI_JOB_TOKEN`, `CI_REPOSITORY_URL` | |
+| Protected environments: deployers per environment name or `*` pattern | Approval rules, deployment tiers, groups as deployers |
+| Predefined `CI_*` variables, `CI_JOB_TOKEN`, `CI_REPOSITORY_URL`, `CI_JOB_MANUAL` | |
+| `GITLAB_USER_*` of who ran or retried a job (or a job it waits on), else of who started the pipeline | |
 
 Rule expressions support `==`, `!=`, `=~`, `!~`, `&&`, `||`, `!`, parentheses,
 `null` and `/regex/i`.
@@ -171,8 +177,9 @@ Rule expressions support `==`, `!=`, `=~`, `!~`, `&&`, `||`, `!`, parentheses,
 People see only the repositories they are members of (*Settings → Members* of each
 repository), with *read*, *write* (push, run pipelines) or *maintain* (settings,
 variables, members) access. Administrators see every repository, create and delete
-repositories, and manage users and runners. See [SECURITY.md](SECURITY.md) for the
-security model.
+repositories, and manage users and runners. Deployments can be limited further to
+named people per environment (*Settings → Protected environments*). See
+[SECURITY.md](SECURITY.md) for the security model.
 
 ## Configuration
 

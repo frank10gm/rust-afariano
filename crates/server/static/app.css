@@ -157,6 +157,7 @@ svg.i { width: 16px; height: 16px; flex: none; }
   font: 500 14px/1 var(--font); cursor: pointer; white-space: nowrap; text-decoration: none;
 }
 .btn:hover { background: var(--bg-hover); text-decoration: none; }
+.btn:disabled, .btn:disabled:hover { opacity: .5; cursor: not-allowed; background: var(--bg); }
 .btn.confirm { background: var(--olive); border-color: var(--olive); color: var(--on-olive); }
 .btn.confirm:hover { background: var(--olive-hover); border-color: var(--olive-hover); }
 .btn.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 35%, var(--line)); }

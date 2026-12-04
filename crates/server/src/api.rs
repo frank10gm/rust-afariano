@@ -16,7 +16,7 @@ use crate::app::{AppState, Shared};
 use crate::auth::{ApiCaller, TokenUser2};
 use crate::error::{AppError, AppResult, bad};
 use crate::models::{JOB_COLS, Job, PIPELINE_COLS, Pipeline, RUNNER_COLS, Repo, Runner, User, Variable};
-use crate::{ops, pipelines};
+use crate::{ops, pipelines, protected};
 
 fn require_admin(user: &User) -> AppResult<()> {
     if user.is_admin { Ok(()) } else { Err(AppError::Forbidden) }
@@ -474,6 +474,64 @@ pub async fn delete_variable(
     Ok(StatusCode::NO_CONTENT)
 }
 
+// ---------------------------------------------------------------- protected environments
+
+fn protected_json(e: &protected::Listed) -> Value {
+    json!({
+        "name": e.name,
+        "deployers": e.deployers.iter().map(|d| d.email.as_str()).collect::<Vec<_>>(),
+    })
+}
+
+/// `GET /api/v1/repos/{ns}/{name}/protected_environments` (maintain).
+pub async fn list_protected_environments(
+    State(state): State<Shared>,
+    TokenUser2(user): TokenUser2,
+    Path((ns, name)): Path<(String, String)>,
+) -> AppResult<Json<Value>> {
+    let (repo, _) = access::repo(&state, &user, &ns, &name, Role::Maintain).await?;
+    let list = protected::list(&state, repo.id).await?;
+    Ok(Json(json!(list.iter().map(protected_json).collect::<Vec<_>>())))
+}
+
+#[derive(Deserialize)]
+pub struct ProtectedBody {
+    deployers: Vec<String>,
+}
+
+/// `PUT /api/v1/repos/{ns}/{name}/protected_environments/{env}` `{"deployers": ["ana@example.com"]}`
+/// — protects the environment (a name or a pattern with `*`; `/` may be sent as `%2F`), or
+/// replaces its deployers (maintain).
+pub async fn put_protected_environment(
+    State(state): State<Shared>,
+    TokenUser2(user): TokenUser2,
+    Path((ns, name, env)): Path<(String, String, String)>,
+    Json(b): Json<ProtectedBody>,
+) -> AppResult<Json<Value>> {
+    let (repo, _) = access::repo(&state, &user, &ns, &name, Role::Maintain).await?;
+    let env = protected::clean_name(&env).map_err(bad)?;
+    let ids = protected::resolve_deployers(&state, b.deployers.iter().map(String::as_str)).await?.map_err(bad)?;
+    protected::save(&state, repo.id, &env, &ids).await?;
+    tracing::info!(repo = %repo.path(), environment = %env, deployers = ids.len(), by = %user.email, "protected environment saved");
+    let list = protected::list(&state, repo.id).await?;
+    let saved = list.iter().find(|e| e.name == env).ok_or(AppError::NotFound)?;
+    Ok(Json(protected_json(saved)))
+}
+
+/// `DELETE /api/v1/repos/{ns}/{name}/protected_environments/{env}` (maintain).
+pub async fn delete_protected_environment(
+    State(state): State<Shared>,
+    TokenUser2(user): TokenUser2,
+    Path((ns, name, env)): Path<(String, String, String)>,
+) -> AppResult<StatusCode> {
+    let (repo, _) = access::repo(&state, &user, &ns, &name, Role::Maintain).await?;
+    if !protected::remove(&state, repo.id, env.trim()).await? {
+        return Err(AppError::NotFound);
+    }
+    tracing::info!(repo = %repo.path(), environment = %env.trim(), by = %user.email, "protected environment removed");
+    Ok(StatusCode::NO_CONTENT)
+}
+
 // ---------------------------------------------------------------- pipelines and jobs
 
 async fn pipeline_json(state: &AppState, repo: &Repo, p: &Pipeline) -> AppResult<Value> {
@@ -558,7 +616,11 @@ pub async fn pipeline_action(
     let p = load_pipeline(&state, &repo, iid).await?;
     match action.as_str() {
         "cancel" => pipelines::cancel_pipeline(&state, p.id).await?,
-        "retry" => pipelines::retry_pipeline(&state, p.id, &user).await.map_err(|e| bad(e.to_string()))?,
+        "retry" => {
+            let jobs = pipelines::retryable_jobs(&state, p.id).await?;
+            protected::require_pipeline_retry(&state, repo.id, &jobs, &user).await?;
+            pipelines::retry_pipeline(&state, p.id, &user).await.map_err(|e| bad(e.to_string()))?
+        }
         _ => return Err(AppError::NotFound),
     }
     let p = load_pipeline(&state, &repo, iid).await?;
@@ -594,7 +656,8 @@ pub async fn job_log(
 }
 
 /// `POST /api/v1/repos/{ns}/{name}/jobs/{id}/{play|retry|cancel}` (write). Answers
-/// with the job (for `retry`, the new job).
+/// with the job (for `retry`, the new job). Playing or retrying a job of a protected
+/// environment also needs the caller among its deployers (`403` otherwise).
 pub async fn job_action(
     State(state): State<Shared>,
     TokenUser2(user): TokenUser2,
@@ -602,6 +665,9 @@ pub async fn job_action(
 ) -> AppResult<Json<Value>> {
     let (repo, _) = access::repo(&state, &user, &ns, &name, Role::Write).await?;
     let job = load_job(&state, &repo, id).await?;
+    if matches!(action.as_str(), "play" | "retry") {
+        protected::require_deployer(&state, &job, &user).await?;
+    }
     let target = match action.as_str() {
         "play" => {
             if job.status != "manual" {
