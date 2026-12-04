@@ -4,9 +4,9 @@
 use std::time::Duration;
 
 use axum::Json;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use rust_afariano_proto as proto;
 use serde::Deserialize;
@@ -25,15 +25,23 @@ async fn runner_auth(state: &Shared, headers: &HeaderMap) -> AppResult<Runner> {
 
 async fn record_hello(state: &Shared, runner: &Runner, hello: &proto::RunnerHello) -> AppResult<()> {
     let clip = |s: &str| s.chars().take(100).collect::<String>();
-    sqlx::query("UPDATE runners SET version = $2, platform = $3, executor = $4, hostname = $5 WHERE id = $1")
-        .bind(runner.id)
-        .bind(clip(&hello.version))
-        .bind(clip(&hello.platform))
-        .bind(clip(&hello.executor))
-        .bind(clip(&hello.hostname))
-        .execute(&state.db)
-        .await?;
+    sqlx::query(
+        "UPDATE runners SET version = $2, platform = $3, executor = $4, hostname = $5, features = $6 WHERE id = $1",
+    )
+    .bind(runner.id)
+    .bind(clip(&hello.version))
+    .bind(clip(&hello.platform))
+    .bind(clip(&hello.executor))
+    .bind(clip(&hello.hostname))
+    .bind(features(hello))
+    .execute(&state.db)
+    .await?;
     Ok(())
+}
+
+/// The features of a hello, bounded (they are only compared, never trusted for more).
+fn features(hello: &proto::RunnerHello) -> Vec<String> {
+    hello.features.iter().take(20).map(|f| f.chars().take(50).collect()).collect()
 }
 
 pub async fn verify(
@@ -58,7 +66,12 @@ pub async fn request_job(
     Json(hello): Json<proto::RunnerHello>,
 ) -> AppResult<Response> {
     let runner = runner_auth(&state, &headers).await?;
-    if runner.version != hello.version || runner.executor != hello.executor || runner.platform != hello.platform {
+    let features = features(&hello);
+    if runner.version != hello.version
+        || runner.executor != hello.executor
+        || runner.platform != hello.platform
+        || runner.features != features
+    {
         record_hello(&state, &runner, &hello).await?;
     }
     if runner.paused {
@@ -71,7 +84,7 @@ pub async fn request_job(
         let notified = state.jobs_ready.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if let Some(spec) = pipelines::assign(&state, &runner).await? {
+        if let Some(spec) = pipelines::assign(&state, &runner, &features).await? {
             return Ok(Json(spec).into_response());
         }
         if tokio::time::timeout_at(deadline, notified).await.is_err() {
@@ -133,6 +146,47 @@ pub async fn finish_job(
     pipelines::finish(&state, job_id, status, result.exit_code, result.failure_reason.map(|r| r.as_str())).await?;
     tracing::info!(job = job_id, status, "job finished");
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PUT /api/v1/runner/jobs/{id}/artifacts`: the job's archive, with its own job token,
+/// while it runs. A second upload replaces the first.
+pub async fn put_artifacts(
+    State(state): State<Shared>,
+    Path(job_id): Path<i64>,
+    headers: HeaderMap,
+    body: Body,
+) -> AppResult<Response> {
+    let token = bearer(&headers).ok_or(AppError::Unauthorized)?;
+    let job = auth::job_by_token(&state, token).await?.ok_or(AppError::Unauthorized)?;
+    if job.id != job_id {
+        return Err(AppError::Forbidden);
+    }
+    let length = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
+    let done = crate::artifacts::upload(&state, job_id, body, length).await?;
+    tracing::info!(job = job_id, size = done.size, "artifacts uploaded");
+    Ok((StatusCode::CREATED, Json(done)).into_response())
+}
+
+/// `GET /api/v1/runner/jobs/{id}/artifacts`: the artifacts of job `{id}`, for a running
+/// job (its token) that depends on it: same pipeline, and among its dependencies. Any
+/// other job gets `404`, as if there were none.
+pub async fn get_artifacts(
+    State(state): State<Shared>,
+    Path(job_id): Path<i64>,
+    headers: HeaderMap,
+) -> AppResult<Response> {
+    let token = bearer(&headers).ok_or(AppError::Unauthorized)?;
+    let me = auth::job_by_token(&state, token).await?.ok_or(AppError::Unauthorized)?;
+    let me = pipelines::get_job(&state, me.id).await?;
+    let deps = {
+        let mut conn = state.db.acquire().await?;
+        crate::artifacts::dependency_jobs(&mut conn, &me).await?
+    };
+    let dep = deps.iter().find(|d| d.id == job_id).ok_or(AppError::NotFound)?;
+    let a = crate::artifacts::get(&state.db, job_id).await?.ok_or(AppError::NotFound)?;
+    let resp = crate::artifacts::response(&state, &a, &dep.name).await?;
+    tracing::info!(job = me.id, from_job = job_id, "artifacts downloaded by a job");
+    Ok(resp)
 }
 
 #[derive(Deserialize)]

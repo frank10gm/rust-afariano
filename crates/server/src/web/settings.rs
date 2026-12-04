@@ -889,10 +889,12 @@ pub async fn delete_repo(
     }
     let job_ids: Vec<i64> =
         sqlx::query_scalar("SELECT id FROM jobs WHERE repo_id = $1").bind(repo.id).fetch_all(&state.db).await?;
+    let artifact_files = crate::artifacts::repo_files(&state.db, repo.id).await?;
     sqlx::query("DELETE FROM repos WHERE id = $1").bind(repo.id).execute(&state.db).await?;
     for id in job_ids {
         state.logs.delete(id).await;
     }
+    crate::artifacts::remove_files(&state.cfg.data_dir, &artifact_files).await;
     let dir = crate::git::repo_dir(&state.cfg.data_dir, repo.id);
     if dir.starts_with(state.cfg.data_dir.join("repos")) {
         tokio::fs::remove_dir_all(&dir).await.map_err(|e| AppError::Internal(e.into()))?;

@@ -143,15 +143,31 @@ curl "${auth[@]}" -X PUT "$API/repos/acme/site/protected_environments/review%2F*
 | `POST /repos/{ns}/{name}/jobs/{id}/play` | write | starts a manual job → job; protected environment: deployers only (`403`) |
 | `POST /repos/{ns}/{name}/jobs/{id}/retry` | write | → the new job; protected environment: deployers only (`403`) |
 | `POST /repos/{ns}/{name}/jobs/{id}/cancel` | write | → job |
+| `GET /repos/{ns}/{name}/jobs/{id}/artifacts` | read, and what the job's `artifacts:access` asks | the archive (`application/gzip`, a `.tar.gz` attachment); `403` when `access` keeps the caller out (`none`: everyone, administrators included), `404` when the job kept none, `410` once expired or deleted |
+| `DELETE /repos/{ns}/{name}/jobs/{id}/artifacts` | maintain | `204`; `404` when there are none (left). Jobs that need them fail from then on |
 
 A pipeline is `{"iid", "status", "ref", "sha", "source", "error", "web_url",
 "started_by_job", "started_pipelines", "jobs": [{"id", "name", "stage", "status", "when",
-"environment", "failure_reason", "web_url"}]}`; a job answer is `{"id", "name", "status", "web_url"}`.
+"environment", "failure_reason", "artifacts", "web_url"}]}`; a job answer is `{"id", "name", "status", "web_url"}`.
+A job's `artifacts` is `null` or `{"size", "created_at", "expire_at", "access", "status"}`,
+`expire_at` `null` for `expire_in: never`, `access` one of `all`, `developer`,
+`maintainer`, `none`, `status` one of `available`, `expired`, `deleted`.
 `started_by_job` is `{"id", "name", "pipeline_iid"}` for a pipeline a job started with
 its job token, else `null`; `started_pipelines` lists the `iid`s its own jobs started.
-A job's `failure_reason` is `null` or, among others, `outdated_deployment` or
-`protected_environment`: the job did not run (*Prevent outdated deployment jobs*, or
-*Protected environments* above).
+A job's `failure_reason` is `null` or, among others, `outdated_deployment`,
+`protected_environment` or `missing_dependency_failure`: the job did not run (*Prevent
+outdated deployment jobs*, *Protected environments* above, or the artifacts of a job it
+depends on expired or were deleted; its log names that job).
+
+**Artifacts** are for jobs first: a job downloads those of the jobs it depends on with
+its own token through the runner API below, people only as `artifacts:access` allows.
+Downloads are never cached (`Cache-Control: private, no-store`) and always attachments.
+Nothing lists an archive's files: download it and use `tar -tzf`.
+
+```sh
+curl -sf -H "Authorization: Bearer $TOKEN" -o plan.tar.gz $API/repos/acme/infra/jobs/42/artifacts
+curl -sf -H "Authorization: Bearer $TOKEN" -X DELETE $API/repos/acme/infra/jobs/42/artifacts
+```
 
 **From a job.** A job can start a pipeline with `Authorization: Bearer $CI_JOB_TOKEN`
 instead of a personal access token, and read its repository's pipelines the same way.
@@ -205,4 +221,20 @@ curl "${auth[@]}" -X POST $API/users/sync@example.com/tokens -d '{"name": "sync 
 | `PATCH /runners/{id}` | any of `tags` (replaces the list), `run_untagged`, `paused` → runner |
 
 A runner is `{"id", "name", "tags", "run_untagged", "paused", "online",
-"contacted_at", "hostname", "platform", "executor", "version"}`.
+"contacted_at", "hostname", "platform", "executor", "version", "features"}`; `features`
+is what it said it supports (`["artifacts"]` from this version on, `[]` for older
+runners, which get no job that uploads or downloads artifacts).
+
+## Runner API (for runners)
+
+Runners use `/api/v1/runner/…` with their runner token (`rfr_…`) to ask for jobs, and
+with each job's token (`rfj_…`, valid only while that job runs) for everything about
+that job. The protocol is in `crates/proto`; two calls carry artifacts:
+
+| Call | Token | Body / answer |
+|---|---|---|
+| `PUT /runner/jobs/{id}/artifacts` | job `{id}`'s own | the gzip-compressed tar, streamed (`Content-Type: application/gzip`, `Content-Length` advised) → `201 {"size", "sha256", "expire_at"}`. Replaces an earlier upload of the same job. `400` when the job has no `artifacts:` or the body is not gzip, `401` once the job is over, `403` with another job's token, `413` beyond `RUST_AFARIANO_ARTIFACTS_MAX_SIZE_MB` (checked from `Content-Length` and again while streaming), `409` while another upload of the same job is under way, `410` once a maintainer deleted the job's artifacts (they stay deleted), `503` when the server is receiving too many uploads (try again). An upload must finish within 30 minutes and never pause for 5 |
+| `GET /runner/jobs/{id}/artifacts` | a running job that depends on job `{id}` | the archive; `404` for a job of another pipeline or repository or one it does not depend on (as if there were none), `410` with the reason once expired or deleted, `401` for a finished or unknown token |
+
+A runner says what it supports in the `features` of its requests (`RunnerHello`):
+without `"artifacts"` it is never given a job that keeps artifacts or downloads some.

@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 
-use rust_afariano_ci::{Context, Error, Job, Outcome, Plan, When, evaluate_if, parse_duration, plan};
+use rust_afariano_ci::{
+    Artifacts, ArtifactsAccess, ArtifactsWhen, Context, DEFAULT_ARTIFACTS_EXPIRE_SECS, Error, Job, Outcome, Plan, When,
+    evaluate_if, parse_duration, plan,
+};
 
 fn ctx_with(pairs: &[(&str, &str)]) -> Context {
     let mut v: BTreeMap<String, String> = [
@@ -377,14 +380,13 @@ fn static_errors() {
         ("job: {stage: nope, script: x}\n", "stage `nope` is not defined"),
         ("stages: [build]\njob: {script: x}\n", "stage `test` is not defined"),
         ("job: {image: alpine}\n", "`script` is missing"),
-        ("job: {script: x, artifacts: {paths: [a]}}\n", "job `job`: `artifacts` is not supported"),
         ("job: {script: x, cache: {paths: [a]}}\n", "job `job`: `cache` is not supported"),
         ("job: {script: x, parallel: 2}\n", "job `job`: `parallel` is not supported"),
         ("job: {trigger: other/project}\n", "job `job`: `trigger` is not supported"),
-        ("job: {script: x, dependencies: [a]}\n", "`dependencies` is not supported"),
+        ("job: {script: x, dependencies: [a]}\n", "`dependencies` names `a`, which is not defined"),
         ("include: other.yml\njob: {script: x}\n", "top-level `include` is not supported"),
         ("cache: {paths: [a]}\njob: {script: x}\n", "top-level `cache` is not supported"),
-        ("default: {artifacts: {}}\njob: {script: x}\n", "`default:artifacts` is not supported"),
+        ("default: {cache: {}}\njob: {script: x}\n", "`default:cache` is not supported"),
         ("job: {script: x, colour: red}\n", "job `job`: unknown key `colour`"),
         ("job: {script: x, rules: [{changes: [a]}]}\n", "`rules:changes` is not supported"),
         ("job: {script: x, rules: [{exists: [a]}]}\n", "`rules:exists` is not supported"),
@@ -416,8 +418,8 @@ fn static_errors() {
 #[test]
 fn errors_do_not_depend_on_rules() {
     // A broken job is reported even when its rules would leave it out.
-    let msg = err("job: {script: x, rules: [{if: $NOPE}], artifacts: {}}\nok: {script: x}\n");
-    assert!(msg.contains("`artifacts` is not supported"), "{msg}");
+    let msg = err("job: {script: x, rules: [{if: $NOPE}], cache: {}}\nok: {script: x}\n");
+    assert!(msg.contains("`cache` is not supported"), "{msg}");
 }
 
 // ---------------------------------------------------------------------------
@@ -481,4 +483,189 @@ fn variable_value_must_be_one_of_its_options() {
         rust_afariano_ci::form_variables("variables:\n  ENV:\n    value: qa\n    options: [dev]\n    description: d\n")
             .is_err()
     );
+}
+
+// ---------------------------------------------------------------------------
+// artifacts
+
+#[test]
+fn artifacts_every_key() {
+    let p = ok(r#"
+plan:
+  script: terraform plan -out plan.tfplan
+  artifacts:
+    name: "plan-$CI_COMMIT_REF_SLUG"
+    paths: [plan.tfplan, "out/**/*.json", "$CI_PROJECT_DIR/reports/", "${CI_PROJECT_DIR}"]
+    exclude: ["out/**/secret*.json"]
+    expire_in: 30 mins
+    when: always
+    access: none
+    expose_as: "Terraform plan"
+    reports:
+      junit: report.xml
+    untracked: false
+"#);
+    assert_eq!(
+        job(&p, "plan").artifacts,
+        Some(Artifacts {
+            paths: s(&["plan.tfplan", "out/**/*.json", "$CI_PROJECT_DIR/reports/", "${CI_PROJECT_DIR}"]),
+            exclude: s(&["out/**/secret*.json"]),
+            expire_in_secs: Some(1800),
+            when: ArtifactsWhen::Always,
+            name: Some("plan-$CI_COMMIT_REF_SLUG".into()),
+            access: ArtifactsAccess::None,
+        })
+    );
+}
+
+#[test]
+fn artifacts_defaults_and_forms() {
+    let p = ok(r#"
+default:
+  artifacts:
+    paths: [dist/]
+    expire_in: 1 hour
+a: {script: x}
+b: {script: x, artifacts: {paths: bin, expire_in: never, when: on_failure, access: developer}}
+c: {script: x, artifacts: {paths: [c], expire_in: 3600, public: false}}
+d: {script: x, artifacts: {paths: [d], expire_in: 2 days, public: true}}
+"#);
+    let a = job(&p, "a").artifacts.clone().unwrap();
+    assert_eq!(a.paths, s(&["dist/"]));
+    assert_eq!(a.expire_in_secs, Some(3600));
+    assert_eq!(a.when, ArtifactsWhen::OnSuccess);
+    assert_eq!(a.access, ArtifactsAccess::All);
+    assert_eq!(a.name, None);
+    let b = job(&p, "b").artifacts.clone().unwrap();
+    assert_eq!(
+        (b.paths, b.expire_in_secs, b.when, b.access),
+        (s(&["bin"]), None, ArtifactsWhen::OnFailure, ArtifactsAccess::Developer)
+    );
+    let c = job(&p, "c").artifacts.clone().unwrap();
+    assert_eq!((c.expire_in_secs, c.access), (Some(3600), ArtifactsAccess::Developer), "public: false is developer");
+    let d = job(&p, "d").artifacts.clone().unwrap();
+    assert_eq!((d.expire_in_secs, d.access), (Some(172_800), ArtifactsAccess::All));
+
+    // Without `expire_in`, GitLab's default of 30 days.
+    let p = ok("j: {script: x, artifacts: {paths: [a], access: maintainer}}\n");
+    let j = job(&p, "j").artifacts.clone().unwrap();
+    assert_eq!((j.expire_in_secs, j.access), (Some(DEFAULT_ARTIFACTS_EXPIRE_SECS), ArtifactsAccess::Maintainer));
+    // Nothing to keep: no artifacts (so any runner can take the job).
+    for src in [
+        "j: {script: x, artifacts: {}}\n",
+        "j: {script: x, artifacts: {reports: {junit: r.xml}}}\n",
+        "j: {script: x, artifacts: {paths: []}}\n",
+        "j: {script: x, artifacts: null}\n",
+        "j: {script: x}\n",
+    ] {
+        assert_eq!(job(&ok(src), "j").artifacts, None, "{src}");
+    }
+    // `extends` merges the mapping, as for any other key.
+    let p = ok(
+        ".keep: {artifacts: {paths: [a], expire_in: 1h}}\nj: {extends: .keep, script: x, artifacts: {when: always}}\n",
+    );
+    let j = job(&p, "j").artifacts.clone().unwrap();
+    assert_eq!((j.paths, j.expire_in_secs, j.when), (s(&["a"]), Some(3600), ArtifactsWhen::Always));
+}
+
+#[test]
+fn artifacts_errors() {
+    let cases: &[(&str, &str)] = &[
+        ("j: {script: x, artifacts: [a]}\n", "`artifacts` must be a mapping"),
+        ("j: {script: x, artifacts: {paths: [a], colour: red}}\n", "unknown key `artifacts:colour`"),
+        (
+            "j: {script: x, artifacts: {paths: [/etc/passwd]}}\n",
+            "`/etc/passwd` must be relative to the project directory",
+        ),
+        ("j: {script: x, artifacts: {paths: [~/x]}}\n", "must be relative"),
+        ("j: {script: x, artifacts: {paths: [../x]}}\n", "must not leave the project directory"),
+        ("j: {script: x, artifacts: {paths: [a/../../x]}}\n", "must not leave the project directory"),
+        ("j: {script: x, artifacts: {paths: [$CI_PROJECT_DIR/../x]}}\n", "must not leave the project directory"),
+        ("j: {script: x, artifacts: {paths: [a], exclude: [/a]}}\n", "`artifacts:exclude` entry `/a`"),
+        ("j: {script: x, artifacts: {paths: ['']}}\n", "must not be empty"),
+        ("j: {script: x, artifacts: {paths: [a], expire_in: soon}}\n", "`soon` is not a duration (or `never`)"),
+        ("j: {script: x, artifacts: {paths: [a], when: manual}}\n", "`artifacts:when` must be on_success"),
+        ("j: {script: x, artifacts: {paths: [a], access: everyone}}\n", "`artifacts:access` must be all"),
+        ("j: {script: x, artifacts: {paths: [a], access: all, public: true}}\n", "either `artifacts:access` or"),
+        ("j: {script: x, artifacts: {paths: [a], public: nope}}\n", "`artifacts:public` must be true or false"),
+        ("j: {script: x, artifacts: {untracked: true}}\n", "`artifacts:untracked` is not supported"),
+        ("j: {script: x, artifacts: {reports: {dotenv: build.env}}}\n", "`artifacts:reports:dotenv` is not supported"),
+        ("j: {script: x, artifacts: {reports: junit.xml}}\n", "`artifacts:reports` must be a mapping"),
+        ("j: {script: x, dependencies: a}\n", "`dependencies` must be a list"),
+        (
+            "j: {script: x, needs: [{job: a, artifacts: maybe}]}\na: {script: x}\n",
+            "`needs:artifacts` must be true or false",
+        ),
+    ];
+    for (src, needle) in cases {
+        let message = err(src);
+        assert!(message.contains(needle), "{src:?}: {message:?} should mention {needle:?}");
+    }
+}
+
+/// Which jobs' artifacts a job downloads: GitLab's rules.
+#[test]
+fn artifacts_download_set() {
+    let p = ok(r#"
+stages: [build, test, deploy]
+compile: {stage: build, script: x, artifacts: {paths: [bin]}}
+docs: {stage: build, script: x, artifacts: {paths: [site]}}
+lint: {stage: build, script: x, rules: [{when: never}]}
+unit: {stage: test, script: x}
+only_docs: {stage: test, script: x, dependencies: [docs]}
+nothing: {stage: test, script: x, dependencies: []}
+dag: {stage: test, script: x, needs: [compile, {job: docs, artifacts: false}]}
+dag_none: {stage: test, script: x, needs: []}
+dag_narrowed: {stage: test, script: x, needs: [compile, docs], dependencies: [docs]}
+gone: {stage: deploy, script: x, dependencies: [lint, compile]}
+"#);
+    // No `needs`, no `dependencies`: every job of an earlier stage.
+    assert_eq!(job(&p, "unit").dependencies, None);
+    assert_eq!(job(&p, "compile").dependencies, None);
+    assert_eq!(job(&p, "only_docs").dependencies, Some(s(&["docs"])));
+    assert_eq!(job(&p, "nothing").dependencies, Some(vec![]));
+    // `needs`: the needed jobs, without those marked `artifacts: false`.
+    assert_eq!(job(&p, "dag").dependencies, Some(s(&["compile"])));
+    assert_eq!(job(&p, "dag").needs, Some(s(&["compile", "docs"])));
+    assert_eq!(job(&p, "dag_none").dependencies, Some(vec![]));
+    assert_eq!(job(&p, "dag_narrowed").dependencies, Some(s(&["docs"])));
+    // A dependency its rules leave out of this pipeline is dropped.
+    assert_eq!(job(&p, "gone").dependencies, Some(s(&["compile"])));
+
+    let cases: &[(&str, &str)] = &[
+        (
+            "a: {script: x, dependencies: [b]}\nb: {script: x}\n",
+            "`dependencies` names `b`, which is not in an earlier stage",
+        ),
+        (
+            "stages: [a, b]\nx: {stage: a, script: x, dependencies: [y]}\ny: {stage: b, script: x}\n",
+            "which is not in an earlier stage",
+        ),
+        ("a: {script: x, dependencies: [a]}\n", "not in an earlier stage"),
+        (
+            "stages: [a, b]\nx: {stage: a, script: x}\ny: {stage: b, script: x, needs: [], dependencies: [x]}\n",
+            "`dependencies` names `x`, which must also be in its `needs`",
+        ),
+        ("a: {script: x, dependencies: [.hidden]}\n.hidden: {script: x}\n", "`.hidden`, which is not defined"),
+    ];
+    for (src, needle) in cases {
+        let message = err(src);
+        assert!(message.contains(needle), "{src:?}: {message:?} should mention {needle:?}");
+    }
+    // Same stage is fine through `needs`.
+    let p = ok("a: {script: x, artifacts: {paths: [a]}}\nb: {script: x, needs: [a], dependencies: [a]}\n");
+    assert_eq!(job(&p, "b").dependencies, Some(s(&["a"])));
+}
+
+/// The plan a job is stored with deserialises without the new fields (pipelines
+/// created before the upgrade): no artifacts, GitLab's default download set.
+#[test]
+fn jobs_stored_before_artifacts_still_load() {
+    let p = ok("a: {script: x}\n");
+    let mut value = serde_json::to_value(job(&p, "a")).unwrap();
+    let obj = value.as_object_mut().unwrap();
+    assert!(!obj.contains_key("artifacts") && !obj.contains_key("dependencies"));
+    obj.remove("artifacts");
+    let back: Job = serde_json::from_value(value).unwrap();
+    assert_eq!((back.artifacts, back.dependencies), (None, None));
 }

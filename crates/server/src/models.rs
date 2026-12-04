@@ -201,13 +201,20 @@ pub struct Runner {
     pub platform: String,
     pub executor: String,
     pub hostname: String,
+    /// What it said it can do (`RunnerHello.features`), e.g. `artifacts`.
+    pub features: Vec<String>,
 }
 
 pub const RUNNER_COLS: &str =
-    "id, name, tags, run_untagged, paused, created_at, contacted_at, version, platform, executor, hostname";
+    "id, name, tags, run_untagged, paused, created_at, contacted_at, version, platform, executor, hostname, features";
 
 impl Runner {
     pub fn online(&self) -> bool {
         self.contacted_at.is_some_and(|t| (Utc::now() - t).num_seconds() < 120)
+    }
+
+    /// Can take jobs that upload or download artifacts.
+    pub fn has_artifacts(&self) -> bool {
+        self.features.iter().any(|f| f == rust_afariano_proto::FEATURE_ARTIFACTS)
     }
 }

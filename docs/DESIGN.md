@@ -63,7 +63,7 @@ Supported keywords — exactly what the existing pipelines use, plus a few cheap
 
 - top level: `workflow: {rules}`, `stages`, `variables`, `default`
   (`image`, `services`, `before_script`, `after_script`, `tags`, `timeout`,
-  `interruptible`), and the legacy top-level `image`, `services`,
+  `interruptible`, `artifacts`), and the legacy top-level `image`, `services`,
   `before_script`, `after_script`.
 - hidden jobs (`.name`) and `extends` (string or list, recursive, deep-merge of
   maps, later wins, arrays replaced — GitLab semantics); YAML anchors/aliases
@@ -72,15 +72,17 @@ Supported keywords — exactly what the existing pipelines use, plus a few cheap
   `services` (string or `{name, alias, entrypoint, command, variables}`),
   `before_script`/`script`/`after_script` (string or list, nested lists
   flattened), `variables` (scalar or `{value, description, expand}`), `needs`
-  (strings or `{job, optional}`), `rules` (`if`, `when`, `allow_failure`,
+  (strings or `{job, optional, artifacts}`), `dependencies`, `artifacts` (see
+  *Artifacts* below), `rules` (`if`, `when`, `allow_failure`,
   `variables`; `changes`/`exists` → error "not supported"), `only`/`except`
   (refs list incl. `branches`, `tags`, `/regex/`), `when` (`on_success`,
   `on_failure`, `always`, `manual`, `never`), `allow_failure` (bool or
   `{exit_codes}` → bool true), `environment` (string or `{name, url}`),
   `resource_group`, `timeout`, `tags`, `interruptible`, `retry` (int or `{max}`).
 - unsupported keys that change behaviour (`include`, `trigger`, `parallel`,
-  `artifacts`, `cache`, …) fail the pipeline with a clear message; harmless ones
-  (`coverage`, `description`) are ignored.
+  `cache`, `artifacts:untracked`, `artifacts:reports:dotenv`, …) fail the pipeline
+  with a clear message; harmless ones (`coverage`, `description`, `artifacts:expose_as`,
+  `artifacts:reports` other than `dotenv`) are ignored.
 - `stages` default `[build, test, deploy]`; `.pre` first and `.post` last always exist.
 - `rules:if` grammar: `$VAR`, `"str"`/`'str'`, `null`, `/re/flags`, `==`, `!=`,
   `=~`, `!~`, `&&`, `||`, `!`, parentheses. Undefined var = null; `$VAR` alone =
@@ -144,6 +146,90 @@ Job statuses: `created` (waiting on deps) → `pending` (runner may take it) →
 - Each pipeline's commit is kept as `refs/pipelines/<id>` (`transfer.hideRefs`:
   never advertised, never pushable; `uploadpack.allowTipSHA1InWant`), so runners
   and retries still fetch it after a force push.
+
+## Artifacts (`artifacts.rs`, runner `artifacts.rs`)
+
+GitLab's job artifacts, built for one case first: a `plan` job keeps a Terraform plan
+holding an admin token, and a manual, protected `apply` played later must apply exactly
+that plan, while no person can download it.
+
+- YAML (`ci/plan.rs`): `artifacts: {paths, exclude, expire_in, when, name, access}`,
+  also in `default:` (a job's own `artifacts:` replaces it as a whole). `paths` and
+  `exclude` are globs relative to the project directory (`$CI_PROJECT_DIR/` in front is
+  allowed); absolute paths, `~` and any `..` segment are refused at pipeline creation,
+  and again by the runner after expanding variables. `expire_in`: GitLab durations
+  (`30 mins`, `1 hour`, `2 days`, `1 week`, `3 mos`, `1 yr`, plain seconds) or `never`;
+  default 30 days. `when`: `on_success` (default), `on_failure`, `always`. `access`:
+  `all` (default), `developer` (write), `maintainer`, `none`; `public: false` means
+  `developer` (both together are an error). `untracked: true` and `reports:dotenv`
+  (it passes variables) are refused; other `reports` and `expose_as` are ignored. An
+  `artifacts:` without `paths` keeps nothing.
+- Which artifacts a job downloads (`Job.dependencies`, resolved at pipeline creation):
+  `dependencies: [jobs]` (only earlier stages, and only jobs also in `needs` when it has
+  `needs`; `[]` downloads nothing); else, with `needs`, the needed jobs whose entry does
+  not say `artifacts: false`; else every job of an earlier stage. Jobs removed by rules
+  drop out of the list. On the server the list is applied to the jobs of the same
+  pipeline that are not `retried`, so a retried job's new run replaces the old one
+  (`artifacts::dependency_jobs`). A dependency whose latest run is still `created`,
+  `pending` or `running` (retried after its dependent was played) makes the dependent
+  wait, `pending`, with the reason on its page, rather than take the old artifacts; if
+  that run then ends without artifacts while an earlier one kept some, the dependent
+  fails with `missing_dependency_failure` (the old plan is never applied instead).
+- Storage: one gzip-compressed tar per job, `<data dir>/artifacts/<job id / 1000>/<job
+  id>-<random>.tar.gz` (a name the server makes; rows can only point to that shape), and
+  a `job_artifacts` row (migration 8) with size, SHA-256, `access` and `expire_at` copied
+  from the job's plan (never from the runner). The server never opens an archive: it
+  checks the gzip magic and streams bytes to and from disk.
+- Upload (`PUT /api/v1/runner/jobs/{id}/artifacts`): the job's own token, while it runs;
+  streamed to `artifacts/tmp/*.part` with the size limit
+  (`RUST_AFARIANO_ARTIFACTS_MAX_SIZE_MB`, default 100) checked from `Content-Length` and
+  per chunk, then renamed and recorded in a transaction that locks the job row and
+  requires it still `running`. A second upload replaces the first. A job script holds
+  its token, so uploads are bounded: one per job at a time (`409`), 16 at once for the
+  server (the others wait up to a minute, then `503`, which the runner retries), 30
+  minutes in all and 5 without data, and the job must still be running (checked again
+  every 16 MiB); an upload that ends early leaves no file (a drop guard removes it). A
+  maintainer's delete holds: the job cannot upload again (`410`).
+- Download by a job (`GET …/runner/jobs/{id}/artifacts`): the token of a running job
+  whose dependency list includes job `{id}`; anything else is `404`, a finished token
+  `401`. The runner checks size and SHA-256 before extracting.
+- Download by people (web and API): read access plus `access` (`none`: nobody,
+  administrators included). Always an attachment (`application/gzip`, safe file name from
+  `artifacts:name` with non-secret predefined variables only), `Cache-Control: private,
+  no-store`, `Content-Security-Policy: sandbox`; nothing lists an archive's files.
+  Maintainers delete them (job page, API).
+- Expiry and deletion keep the row (`deleted_at`, `deleted_reason`) and remove the file:
+  the reaper (every minute) removes expired files, and hand-out and downloads compare
+  `expire_at` with the time themselves. A job whose dependency has a row that is expired,
+  deleted, or whose file is missing fails at hand-out with `missing_dependency_failure`
+  and a log note naming the job and why (`Not run: the artifacts of `plan` (job #12)
+  expired at …`); a runner that finds them gone while downloading fails the job the same
+  way. A dependency that kept nothing (no `artifacts:`, nothing matched, failed before
+  uploading) is not missing. So `expire_in` on `plan` is also the window for playing
+  `apply`. Rows go with their job (pipeline, repository); deleting a repository removes
+  its files, and startup removes `tmp` and files no live row points to.
+- Runner capability: requests carry `features` (`RunnerHello`, serde default empty).
+  Runners from before artifacts send none, and `assign` skips (leaves `pending`) every
+  job that keeps artifacts or would download some, handing them the next job instead;
+  the job page says why it waits while no runner online declares `artifacts`. All other
+  jobs still go to old runners. `runners.features` (migration 8) records the last hello.
+
+Differences from GitLab, on purpose or for now:
+
+- tar.gz instead of zip. Hard links are refused (GitLab's zip has none either); symbolic
+  links are kept as links, and those leading out of the project directory are left out
+  when archiving and refused when extracting. File permission bits are kept (a 0600
+  plan stays 0600), setuid, setgid and sticky bits are dropped, and directories are
+  extracted as 0755; owners are not kept.
+- Expired or deleted artifacts keep a row (GitLab deletes it), so jobs that depend on
+  them fail instead of running without them.
+- No "keep the latest artifacts of the latest successful pipeline" exception: `expire_in`
+  always applies.
+- People cannot use a job token on `…/jobs/{id}/artifacts` (GitLab's `CI_JOB_TOKEN`
+  artifact API); jobs get their dependencies through the runner.
+- `dependencies` must name jobs in `needs` when the job has `needs`.
+- `artifacts:name` expands only non-secret predefined variables (job, ref, commit,
+  pipeline, project name).
 
 ## Live pages (`web/live.rs`, `app.js`)
 
@@ -209,9 +295,47 @@ and the outcome of the last sync, webhook call and status update.
   (launchd LaunchAgent on macOS so Docker Desktop's socket is reachable; systemd
   unit on Linux), `uninstall`.
 - Job steps: prepare build dir → git fetch/checkout at SHA (host git, job token)
-  → (docker) network + services + wait for service ports → job container
-  (image entrypoint kept unless overridden) running `sh -c`-style generated
-  script from a mounted file, stdin `/dev/null` → `after_script` → cleanup.
+  → download and extract the dependencies' artifacts → (docker) network + services +
+  wait for service ports → job container (image entrypoint kept unless overridden)
+  running `sh -c`-style generated script from a mounted file, stdin `/dev/null` →
+  `after_script` → (docker) remove the job's containers, then collect, archive and
+  upload artifacts as `artifacts:when` asks (never for a canceled job) → cleanup.
+- Artifacts on the runner (`artifacts.rs`, `artifacts/tarball.rs`, `artifacts/glob.rs`):
+  - Extraction writes only inside the project directory: entries with an absolute path
+    or `..` are refused; every directory on the way must be a real directory (never a
+    link, whether from git, an earlier archive or this one); files replace what is there
+    (`O_EXCL|O_NOFOLLOW`), never write through it; links are created after all files
+    and must then lead inside (resolved against the disk, 40 hops at most, absolute
+    targets refused), else they are removed and the job fails; hard links, devices,
+    FIFOs and sparse files are refused. Caps: 4 GiB extracted and 500,000 entries for
+    all of a job's downloads together, 4 KiB long names, 64 KiB pax headers and 16 MiB
+    of tar metadata per archive. The tar reader is our own because the `tar` crate
+    reads long names and pax headers into memory without a limit.
+  - Collection never follows links: a walk with `lstat`, links archived as links (left
+    out with a warning when they lead outside), files opened one path component at a
+    time with `openat(O_NOFOLLOW)`, so a link swapped in later cannot make the runner
+    read a file outside. In the docker executor the project directory is a host bind
+    mount at `/builds/<project_path>` that containers (root) wrote to: all the job's
+    containers, services included, are removed before collecting, and extraction runs
+    before any container starts. With Docker on Linux and a non-root runner, files a
+    container made unreadable (mode 0600, owned by root) cannot be archived: the job fails
+    with the file named.
+  - Globs: `*`, `?`, `[a-z]`, `[!a]`, `{a,b}` (at most 64 alternatives), `**` as a whole
+    segment; matching is linear (no backtracking blow-up). A directory that matches
+    brings everything below it; `exclude` applies to each path on its own (as in
+    GitLab: exclude `dir/**` rather than `dir`). Paths that match nothing are a warning.
+  - Archives are compressed into a directory of the runner only (`<builds>/tmp/<slot>-job-<id>-private`,
+    mode 0700, not mounted in containers), cut off at the server's size limit (and at
+    4 GiB uncompressed), and the job log shows counts and sizes, never contents.
+    Leftover `*-job-*` directories in `<builds>/tmp` are removed when the runner starts.
+  - `.git` is off limits: an entry with a `.git` component (any case) is refused when
+    extracting and skipped when collecting, so an archive cannot plant hooks or config
+    for the next git command. Git itself runs with `core.hooksPath=/dev/null` and
+    `core.fsmonitor=false`, and a reused checkout gets a fresh `.git/config` (no hooks,
+    no `commondir`; a `.git` that is not a plain directory is removed and cloned again).
+  - What extraction created (files and links, not directories) is removed after the job,
+    once its containers are gone, so a plan does not stay in the builds directory for
+    the next job of the same project on that runner.
 - Script: `set -e`, each line echoed green as `$ cmd` like GitLab.
 - Docker: per-job network `rust-afariano-job-<id>`; services get the job's variables,
   aliases from the image name (`docker:29-dind` → `docker`;

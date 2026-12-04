@@ -32,7 +32,7 @@ rust-afariano-runner install</pre>
         </td>
         <td class="small muted hide-sm"><div class="two-line">
           <span>{% if row.r.hostname.is_empty() %}Not registered yet{% else %}{{ row.r.hostname }}{% endif %}</span>
-          {% if !row.r.platform.is_empty() %}<span>{{ row.r.platform }}, {{ row.r.executor }} executor{% if !row.r.version.is_empty() %}, v{{ row.r.version }}{% endif %}</span>{% endif %}
+          {% if !row.r.platform.is_empty() %}<span>{{ row.r.platform }}, {{ row.r.executor }} executor{% if !row.r.version.is_empty() %}, v{{ row.r.version }}{% if !row.r.has_artifacts() %} (no artifacts: jobs with artifacts wait for another runner){% endif %}{% endif %}</span>{% endif %}
           <span>Last contact {{ row.contacted }}</span>
         </div></td>
         <td>

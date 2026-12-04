@@ -10,7 +10,7 @@ mod yaml;
 
 pub use plan::evaluate_if;
 
-pub use rust_afariano_proto::{ImageSpec, ServiceSpec};
+pub use rust_afariano_proto::{ArtifactsWhen, ImageSpec, ServiceSpec};
 use serde::{Deserialize, Serialize};
 
 /// What the caller knows before reading the YAML.
@@ -83,6 +83,62 @@ pub struct Job {
     pub timeout_secs: Option<u64>,
     pub interruptible: bool,
     pub retry: u32,
+    /// `artifacts:` with at least one path; `None` when the job keeps nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts: Option<Artifacts>,
+    /// The jobs whose artifacts this one downloads before its script. `None`: every job
+    /// of an earlier stage (GitLab's default). Else `dependencies`, or without it the
+    /// `needs` that do not say `artifacts: false`; jobs left out of this pipeline by
+    /// their rules are dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependencies: Option<Vec<String>>,
+}
+
+/// What a job keeps after its script (`artifacts:`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Artifacts {
+    /// Globs relative to the project directory; `$VAR`s are expanded by the runner.
+    pub paths: Vec<String>,
+    pub exclude: Vec<String>,
+    /// Seconds from the upload until the files are deleted; `None` for `never`.
+    pub expire_in_secs: Option<u64>,
+    pub when: ArtifactsWhen,
+    /// Name of the downloaded archive (without `.tar.gz`); `None`: `artifacts`.
+    pub name: Option<String>,
+    pub access: ArtifactsAccess,
+}
+
+/// `expire_in` when the job does not say: GitLab's default.
+pub const DEFAULT_ARTIFACTS_EXPIRE_SECS: u64 = 30 * 86_400;
+
+/// Who may download a job's artifacts (`artifacts:access`). Jobs that depend on it
+/// always may.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactsAccess {
+    /// Everyone who can read the repository.
+    All,
+    /// Members with write access (and maintainers).
+    Developer,
+    /// Members with maintain access (administrators included).
+    Maintainer,
+    /// Nobody: only the jobs that depend on it.
+    None,
+}
+
+impl ArtifactsAccess {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Developer => "developer",
+            Self::Maintainer => "maintainer",
+            Self::None => "none",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        [Self::All, Self::Developer, Self::Maintainer, Self::None].into_iter().find(|a| a.as_str() == s)
+    }
 }
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -114,7 +170,7 @@ pub fn form_variables(yaml: &str) -> Result<Vec<FormVariable>, Error> {
     plan::form_variables(yaml)
 }
 
-/// GitLab duration (`30m`, `1h 30m`, `90 minutes`, `2 hours`, `3600`) → seconds.
+/// GitLab duration (`30m`, `1h 30m`, `90 minutes`, `2 hours`, `2 days`, `3600`) → seconds.
 pub fn parse_duration(s: &str) -> Option<u64> {
     duration::parse(s)
 }

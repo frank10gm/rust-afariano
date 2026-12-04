@@ -25,6 +25,7 @@
 </div>
 {% if cancel_requested %}<div class="alert info">{% call ui::icon("pending") %}{% endcall %}<div>Cancel requested. The runner stops the job at its next check-in.</div></div>{% endif %}
 {% if nav.can_write() && (job.can_play || job.can_retry) && !job.locked.is_empty() %}<div class="alert info">{% call ui::icon("warning") %}{% endcall %}<div>{{ job.locked }}</div></div>{% endif %}
+{% if !waiting.is_empty() %}<div class="alert info">{% call ui::icon("pending") %}{% endcall %}<div>{{ waiting }}</div></div>{% endif %}
 {% if !retried_from.is_empty() %}<div class="alert info">{% call ui::icon("skipped") %}{% endcall %}<div>This job was retried. <a href="{{ retried_from }}">Open the newer run</a>.</div></div>{% endif %}
 </div>
 <div class="job-layout">
@@ -60,6 +61,18 @@
       {% if !tags.is_empty() %}<dt>Tags</dt><dd>{% for t in tags %}<span class="pill">{{ t }}</span> {% endfor %}</dd>{% endif %}
       {% if job.allow_failure %}<dt>On failure</dt><dd>Allowed, the pipeline continues</dd>{% endif %}
     </dl>
+    {% if let Some(a) = artifacts %}
+    <h2 class="side-sub">Job artifacts</h2>
+    <dl class="kv">
+      <dt>Size</dt><dd>{{ a.size }}</dd>
+      <dt>Expires</dt><dd{% if a.gone %} class="muted"{% endif %}>{{ a.expires }}</dd>
+      <dt>Download</dt><dd>{{ a.access }}</dd>
+    </dl>
+    {% if a.can_download || a.can_delete %}<div class="actions side-actions">
+      {% if a.can_download %}<a class="btn sm" href="{{ a.download_url }}" download>{% call ui::i("download") %}{% endcall %}Download</a>{% endif %}
+      {% if a.can_delete %}<form method="post" action="{{ a.delete_url }}" data-confirm="Delete the artifacts of this job? Jobs that need them will fail."><button class="btn sm danger" type="submit">Delete</button></form>{% endif %}
+    </div>{% endif %}
+    {% endif %}
   </aside>
 </div>
 {% endblock %}

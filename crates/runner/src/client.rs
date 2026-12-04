@@ -1,10 +1,19 @@
 //! HTTP client for the runner API (`crates/proto`).
 
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use reqwest::StatusCode;
-use rust_afariano_proto::{JobResult, JobSpec, LogAck, REQUEST_LONG_POLL_SECS, RunnerHello, RunnerInfo};
+use rust_afariano_proto::{
+    ARTIFACTS_CONTENT_TYPE, ArtifactsUploaded, JobResult, JobSpec, LogAck, REQUEST_LONG_POLL_SECS, RunnerHello,
+    RunnerInfo,
+};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt as _;
+
+/// A download may pause this long between two pieces.
+const STALL: Duration = Duration::from_secs(300);
 
 #[derive(Clone)]
 pub struct Client {
@@ -114,6 +123,113 @@ impl Client {
             s => bail!("HTTP {s}: {}", body_snippet(resp).await),
         }
     }
+}
+
+/// Outcome of an artifacts download.
+#[derive(Debug)]
+pub enum Fetch {
+    /// Saved; the SHA-256 of what arrived (lowercase hex).
+    Done { sha256: String },
+    /// `404`/`410`: expired, deleted, or never there. The server's explanation.
+    Gone(String),
+    /// Another refusal (`401`, `403`, …): retrying will not help.
+    Refused(StatusCode, String),
+}
+
+/// Outcome of an artifacts upload.
+#[derive(Debug)]
+pub enum Upload {
+    Done(ArtifactsUploaded),
+    /// `413`: the server's explanation.
+    TooLarge(String),
+    Refused(StatusCode, String),
+}
+
+impl Client {
+    /// Saves the artifacts of job `job_id` to `path` (a new file), with the token of the
+    /// job that needs them; never more than `size` bytes.
+    pub async fn download_artifacts(&self, job_id: i64, job_token: &str, size: u64, path: &Path) -> Result<Fetch> {
+        let mut resp = self
+            .http
+            .get(self.url(&format!("/api/v1/runner/jobs/{job_id}/artifacts")))
+            .bearer_auth(job_token)
+            .send()
+            .await?;
+        match resp.status() {
+            StatusCode::OK => {}
+            StatusCode::NOT_FOUND | StatusCode::GONE => return Ok(Fetch::Gone(message(resp).await)),
+            s if s.is_client_error() => return Ok(Fetch::Refused(s, message(resp).await)),
+            s => bail!("HTTP {s}: {}", body_snippet(resp).await),
+        }
+        let _ = tokio::fs::remove_file(path).await;
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .await
+            .with_context(|| format!("creating {}", path.display()))?;
+        let mut hasher = Sha256::new();
+        let mut got: u64 = 0;
+        while let Some(chunk) =
+            tokio::time::timeout(STALL, resp.chunk()).await.map_err(|_| anyhow!("the download stalled"))??
+        {
+            got += chunk.len() as u64;
+            if got > size {
+                bail!("the server sent more than the {size} bytes expected");
+            }
+            hasher.update(&chunk);
+            file.write_all(&chunk).await?;
+        }
+        if got != size {
+            bail!("the download ended after {got} of {size} bytes");
+        }
+        file.flush().await?;
+        Ok(Fetch::Done { sha256: hex(&hasher.finalize()) })
+    }
+
+    /// Sends the artifacts archive of job `job_id` (`size` bytes, streamed from `file`).
+    pub async fn upload_artifacts(
+        &self,
+        job_id: i64,
+        job_token: &str,
+        file: tokio::fs::File,
+        size: u64,
+    ) -> Result<Upload> {
+        let resp = self
+            .http
+            .put(self.url(&format!("/api/v1/runner/jobs/{job_id}/artifacts")))
+            .bearer_auth(job_token)
+            .header(reqwest::header::CONTENT_TYPE, ARTIFACTS_CONTENT_TYPE)
+            .header(reqwest::header::CONTENT_LENGTH, size)
+            .body(reqwest::Body::from(file))
+            .send()
+            .await?;
+        match resp.status() {
+            s if s.is_success() => Ok(Upload::Done(resp.json().await.context("decoding the upload reply")?)),
+            StatusCode::PAYLOAD_TOO_LARGE => Ok(Upload::TooLarge(message(resp).await)),
+            s if s.is_client_error() => Ok(Upload::Refused(s, message(resp).await)),
+            s => bail!("HTTP {s}: {}", body_snippet(resp).await),
+        }
+    }
+}
+
+/// The `message` of a JSON error reply, or the start of the body.
+async fn message(resp: reqwest::Response) -> String {
+    let text = resp.text().await.unwrap_or_default();
+    let message = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_string))
+        .unwrap_or(text);
+    let mut s: String = message.chars().take(300).collect();
+    if s.len() < message.len() {
+        s.push('…');
+    }
+    s
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[derive(Debug)]

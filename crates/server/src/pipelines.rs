@@ -399,32 +399,62 @@ pub async fn get_pipeline(state: &AppState, pipeline_id: i64) -> sqlx::Result<Pi
 }
 
 /// Take the oldest pending job this runner can run. One global advisory lock
-/// keeps `resource_group` exclusive across concurrent requests.
-pub async fn assign(state: &AppState, runner: &Runner) -> anyhow::Result<Option<proto::JobSpec>> {
+/// keeps `resource_group` exclusive across concurrent requests. `features` are what the
+/// runner declared in this request: without [`proto::FEATURE_ARTIFACTS`] it gets no job
+/// that uploads or downloads artifacts (they stay pending for a runner that has it).
+pub async fn assign(state: &AppState, runner: &Runner, features: &[String]) -> anyhow::Result<Option<proto::JobSpec>> {
     let token = new_token(proto::JOB_TOKEN_PREFIX);
+    let artifacts_ok = features.iter().any(|f| f == proto::FEATURE_ARTIFACTS);
     let mut tx = state.db.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(7378656970)").execute(&mut *tx).await?;
     // Jobs failed instead of handed out: (job, pipeline, failure reason, note for the log).
     let mut refused: Vec<(i64, i64, &'static str, String)> = Vec::new();
-    let job_id = loop {
+    // Jobs this runner cannot take (or no runner yet: their dependencies still run): left
+    // pending.
+    let mut passed: Vec<i64> = Vec::new();
+    let picked = loop {
         let job_id: Option<i64> = sqlx::query_scalar(
             "SELECT j.id FROM jobs j WHERE j.status = 'pending' AND j.tags <@ $1::text[] \
              AND (cardinality(j.tags) > 0 OR $2) \
              AND (j.resource_group IS NULL OR NOT EXISTS (SELECT 1 FROM jobs r WHERE r.repo_id = j.repo_id \
                   AND r.resource_group = j.resource_group AND r.status = 'running')) \
+             AND NOT (j.id = ANY($3)) \
              ORDER BY j.id LIMIT 1",
         )
         .bind(&runner.tags)
         .bind(runner.run_untagged)
+        .bind(&passed)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(job_id) = job_id else { break None };
+        let mut downloads = crate::artifacts::Downloads::default();
         let refusal = match crate::protected::handout_refusal(&mut tx, job_id).await? {
             Some(note) => Some((crate::protected::FAILURE_REASON, note)),
-            None => newer_deployment(&mut tx, job_id).await?.map(|note| ("outdated_deployment", note)),
+            None => match newer_deployment(&mut tx, job_id).await? {
+                Some(note) => Some(("outdated_deployment", note)),
+                None => {
+                    // GitLab: a job whose dependencies' artifacts expired or were deleted fails
+                    // instead of running without them.
+                    let job: Job = sqlx::query_as(sql!("SELECT {JOB_COLS} FROM jobs WHERE id = $1"))
+                        .bind(job_id)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                    downloads = crate::artifacts::downloads(&mut tx, &state.cfg.data_dir, &job).await?;
+                    if !downloads.missing.is_empty() {
+                        Some((crate::artifacts::FAILURE_REASON, crate::artifacts::missing_note(&downloads.missing)))
+                    } else if !downloads.waiting.is_empty()
+                        || crate::artifacts::needs_feature(&job, &downloads) && !artifacts_ok
+                    {
+                        passed.push(job_id);
+                        continue;
+                    } else {
+                        None
+                    }
+                }
+            },
         };
         match refusal {
-            None => break Some(job_id),
+            None => break Some((job_id, downloads.list)),
             Some((reason, note)) => {
                 let pipeline_id: i64 = sqlx::query_scalar(
                     "UPDATE jobs SET status = 'failed', failure_reason = $2, finished_at = now(), \
@@ -444,17 +474,21 @@ pub async fn assign(state: &AppState, runner: &Runner) -> anyhow::Result<Option<
         for (id, pipeline_id, reason, note) in refused {
             state.logs.note(id, &note).await;
             state.logs.end(id);
-            if reason == crate::protected::FAILURE_REASON {
-                tracing::info!(job = id, "job for a protected environment not run: not a deployer");
-            } else {
-                tracing::info!(job = id, "outdated deployment job not run");
+            match reason {
+                crate::protected::FAILURE_REASON => {
+                    tracing::info!(job = id, "job for a protected environment not run: not a deployer")
+                }
+                crate::artifacts::FAILURE_REASON => {
+                    tracing::info!(job = id, "job not run: artifacts it depends on are gone")
+                }
+                _ => tracing::info!(job = id, "outdated deployment job not run"),
             }
             advance(state, pipeline_id).await?;
         }
         // Start over: the job picked last is still free to take.
-        return Box::pin(assign(state, runner)).await;
+        return Box::pin(assign(state, runner, features)).await;
     }
-    let Some(job_id) = job_id else {
+    let Some((job_id, downloads)) = picked else {
         tx.commit().await?;
         return Ok(None);
     };
@@ -470,7 +504,7 @@ pub async fn assign(state: &AppState, runner: &Runner) -> anyhow::Result<Option<
     tx.commit().await?;
     let job = get_job(state, job_id).await?;
     advance(state, job.pipeline_id).await?;
-    match job_spec(state, &job, runner, &token).await {
+    match job_spec(state, &job, runner, &token, downloads).await {
         Ok(spec) => {
             tracing::info!(job = job_id, runner = %runner.name, "job assigned");
             Ok(Some(spec))
@@ -562,7 +596,13 @@ fn put(map: &mut BTreeMap<String, proto::Variable>, key: &str, value: impl Into<
     );
 }
 
-async fn job_spec(state: &AppState, job: &Job, runner: &Runner, token: &str) -> anyhow::Result<proto::JobSpec> {
+async fn job_spec(
+    state: &AppState,
+    job: &Job,
+    runner: &Runner,
+    token: &str,
+    downloads: Vec<proto::ArtifactDownload>,
+) -> anyhow::Result<proto::JobSpec> {
     let pipeline = get_pipeline(state, job.pipeline_id).await?;
     let repo = state.repo_by_id(job.repo_id).await?;
     // GITLAB_USER_*: who played or retried the job, else who started the pipeline.
@@ -692,6 +732,13 @@ async fn job_spec(state: &AppState, job: &Job, runner: &Runner, token: &str) -> 
         after_script: spec.after_script.clone(),
         variables: vars.into_values().collect(),
         timeout_secs,
+        dependencies: downloads,
+        artifacts: spec.artifacts.as_ref().map(|a| proto::ArtifactsUpload {
+            paths: a.paths.clone(),
+            exclude: a.exclude.clone(),
+            when: a.when,
+            max_size: cfg.artifacts_max_size(),
+        }),
     })
 }
 
@@ -717,6 +764,8 @@ pub async fn finish(
     if let Some(pid) = pipeline_id {
         state.logs.end(job_id);
         advance(state, pid).await?;
+        // A pending job may have waited for this one's artifacts.
+        state.jobs_ready.notify_waiters();
     }
     Ok(())
 }
@@ -874,6 +923,7 @@ async fn reap_once(state: &AppState) -> anyhow::Result<()> {
         finish(state, id, "failed", None, Some("runner_system_failure")).await.context("failing lost job")?;
     }
     sqlx::query("DELETE FROM sessions WHERE expires_at < now()").execute(&state.db).await?;
+    crate::artifacts::expire(state).await.context("expiring artifacts")?;
     Ok(())
 }
 

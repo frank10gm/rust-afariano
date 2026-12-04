@@ -1,5 +1,6 @@
 //! GitLab durations (chronic_duration-like): `30m`, `1h 30m`, `90 minutes`,
-//! `2 hours`, `1 hour and 30 minutes`, `1.5h`, `01:30:00`, `3600` (seconds).
+//! `2 hours`, `1 hour and 30 minutes`, `1.5h`, `01:30:00`, `3600` (seconds), `2 days`,
+//! `6 mos 1 day`, `1 year` (a month is 30 days, a year 365.25, as in chronic_duration).
 
 pub fn parse(input: &str) -> Option<u64> {
     let s = input.trim().to_ascii_lowercase();
@@ -46,6 +47,8 @@ fn unit_seconds(unit: &str) -> Option<f64> {
         "h" | "hr" | "hrs" | "hour" | "hours" => 3600.0,
         "d" | "day" | "days" => 86_400.0,
         "w" | "wk" | "wks" | "week" | "weeks" => 604_800.0,
+        "mo" | "mos" | "month" | "months" => 2_592_000.0,
+        "y" | "yr" | "yrs" | "year" | "years" => 31_557_600.0,
         _ => return None,
     })
 }
@@ -84,6 +87,18 @@ mod tests {
         assert_eq!(parse("01:30:00"), Some(5400));
         assert_eq!(parse("2:30"), Some(150));
         assert_eq!(parse(" 3 Hours "), Some(10_800));
+        // `artifacts:expire_in` examples from GitLab's documentation.
+        assert_eq!(parse("42"), Some(42));
+        assert_eq!(parse("42 seconds"), Some(42));
+        assert_eq!(parse("3 mins 4 sec"), Some(184));
+        assert_eq!(parse("2 hrs 20 min"), Some(8400));
+        assert_eq!(parse("2h20min"), Some(8400));
+        assert_eq!(parse("6 mos 1 day"), Some(6 * 2_592_000 + 86_400));
+        assert_eq!(parse("47 yrs 6 mos and 4d"), Some(47 * 31_557_600 + 6 * 2_592_000 + 4 * 86_400));
+        assert_eq!(parse("3 weeks and 2 days"), Some(3 * 604_800 + 2 * 86_400));
+        assert_eq!(parse("30 mins"), Some(1800));
+        assert_eq!(parse("1 hour"), Some(3600));
+        assert_eq!(parse("2 days"), Some(172_800));
     }
 
     #[test]

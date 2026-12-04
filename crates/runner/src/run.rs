@@ -21,6 +21,7 @@ pub fn hello(cfg: &Config) -> RunnerHello {
         platform: crate::platform(),
         executor: cfg.executor.as_str().to_string(),
         hostname: crate::hostname(),
+        features: vec![rust_afariano_proto::FEATURE_ARTIFACTS.to_string()],
     }
 }
 
@@ -53,6 +54,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     if cfg.url.is_empty() || cfg.token.is_empty() {
         bail!("config has no url/token: run `rust-afariano-runner register` first");
     }
+    job::clean_tmp(&cfg);
     let cfg = Arc::new(cfg);
     let client = Client::new(&cfg.url, &cfg.token)?;
     let hello = hello(&cfg);
@@ -153,7 +155,7 @@ async fn worker(
             }
             Ok(Some(spec)) => {
                 backoff = Duration::from_secs(1);
-                let ctx = Ctx { cfg: &cfg, meta: &meta, docker: &docker, slot };
+                let ctx = Ctx { cfg: &cfg, meta: &meta, docker: &docker, slot, client: Some(&client) };
                 run_job(&ctx, &client, spec, &force).await;
                 continue;
             }
@@ -229,7 +231,7 @@ pub async fn exec_local(cfg: Config, job_file: &Path, dir: Option<PathBuf>) -> R
     let spec: JobSpec = serde_json::from_str(&text).context("parsing the job JSON")?;
     let docker = Docker::default();
     let meta = RunnerMeta { name: cfg.name.clone(), tags: Vec::new() };
-    let ctx = Ctx { cfg: &cfg, meta: &meta, docker: &docker, slot: 0 };
+    let ctx = Ctx { cfg: &cfg, meta: &meta, docker: &docker, slot: 0, client: None };
     let cancel = CancellationToken::new();
     let shutdown = CancellationToken::new();
     spawn_signals(shutdown.clone(), cancel.clone());

@@ -67,6 +67,39 @@ Know these before you deploy:
   with user and key). Protected variables reach only pipelines on
   protected branches and tags. Masking hides exact values in job logs; it is not
   a guarantee (a job can always print a secret transformed).
+- **Job artifacts** may hold secrets (a Terraform plan with a token in it). They are
+  stored unencrypted in the data directory (`artifacts/`), like job logs: protect it and
+  its backups. Who may download them is the job's `artifacts:access`: `all` (everyone
+  with read access, the default), `developer` (write), `maintainer`, or `none` (nobody,
+  administrators included; only the later jobs of the same pipeline that depend on the
+  job, with their own job token while they run). Anyone who can push can change
+  `.gitlab-ci.yml`, and with it `access` or what a job prints: `access: none` keeps
+  people from downloading the file, not a job from revealing its content. Downloads are
+  attachments, never cached and never listed; contents are never logged, downloads
+  are (`artifacts downloaded`, with the user or job). Expired and deleted artifacts are
+  removed from disk; the jobs that need them then fail, and a maintainer's delete cannot
+  be undone by the job uploading again. Runners refuse archives that would write outside
+  the project directory (absolute paths, `..`, links leading out, writing through links,
+  hard links, devices) or into `.git`, cap what they extract, and remove what they
+  extracted after the job; they collect files without following links out of the
+  project directory. Git on the runner never runs hooks or fsmonitor commands.
+  Uploads are bounded per job and for the server (one at a time per job, 16 at once,
+  30 minutes, the size limit), since a job script holds its job token. Known limits:
+  - Administrators can still reach `access: none` artifacts outside the UI (the data
+    directory, or a job they write that depends on the job), and so can anyone holding a
+    runner token (it can take jobs and use their tokens). Treat runner tokens and runner
+    hosts as able to read every artifact.
+  - With the shell executor, jobs run as the runner's user and can read the job tokens of
+    other jobs running at the same time on that runner (process environments, the
+    runner's files), and with them those jobs' dependencies. Use one job at a time
+    (`concurrent = 1`), or the docker executor, on runners that handle such artifacts.
+  - The `access` a job's artifacts get comes from the `.gitlab-ci.yml` of the commit the
+    job runs: someone who can push can run the same job with a weaker `access` and publish
+    a copy. `access` protects one file, not the means to make another.
+  - Projects share a builds directory per runner slot: a container that is still running
+    after a job (an earlier runner crash) could change files of the next job of the same
+    project. Leftovers of extraction are removed after each job, and `.git` is never
+    written by artifacts.
 - **Run variables** (given when a pipeline is started, in *Run pipeline* or the
   API) are stored in plain text with the pipeline. The pipeline page shows only
   their keys. With *Show variables in the pipeline list* on, the list shows their

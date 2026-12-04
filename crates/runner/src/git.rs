@@ -28,9 +28,11 @@ struct Git<'a> {
 impl Git<'_> {
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new("git");
+        // Hooks and fsmonitor would run programs on this host: never from a checkout.
         c.arg("-C")
             .arg(self.dir)
             .args(["-c", "credential.helper="])
+            .args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"])
             .arg("-c")
             .arg(format!("safe.directory={}", self.dir.display()))
             .args(args);
@@ -92,7 +94,7 @@ pub async fn checkout(
 
     // The project path, not the host directory: logs are shared with everyone
     // who can see the repository and should not reveal the runner's file system.
-    if dir.join(".git").is_dir() {
+    if reusable(dir)? {
         log.line(&format!("Reusing the Git checkout of {}", spec.project_path));
     } else {
         log.line(&format!("Initialized an empty Git checkout for {}", spec.project_path));
@@ -149,6 +151,83 @@ pub async fn checkout(
     Ok(Checkout::Done)
 }
 
+/// The `.git` config the runner writes over a reused checkout's: the remote is set again
+/// right after.
+const CLEAN_CONFIG: &str = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n";
+
+/// Can the checkout in `dir` be reused? Jobs ran in it since it was made (a docker job as
+/// root, artifacts extracted there), so its `.git` is not trusted: a `.git` that is not a
+/// plain directory is removed (a fresh one is made), and a plain one loses its hooks and
+/// gets a config of ours, as a config can name programs git runs (`core.fsmonitor`,
+/// `core.sshCommand`, filters, `include.path`).
+fn reusable(dir: &Path) -> Result<bool> {
+    let git_dir = dir.join(".git");
+    match std::fs::symlink_metadata(&git_dir) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => {
+            std::fs::remove_file(&git_dir)?;
+            return Ok(false);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    }
+    for name in ["hooks", "config", "commondir"] {
+        let p = git_dir.join(name);
+        match std::fs::symlink_metadata(&p) {
+            Ok(m) if m.is_dir() => std::fs::remove_dir_all(&p)?,
+            Ok(_) => std::fs::remove_file(&p)?,
+            Err(_) => {}
+        }
+    }
+    crate::job::write_file(&git_dir.join("config"), CLEAN_CONFIG.as_bytes(), 0o644)?;
+    Ok(true)
+}
+
 fn is_hex_sha(s: &str) -> bool {
     (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a job (or before this check, an archive) can leave in `.git` does not run at
+    /// the next checkout.
+    #[test]
+    fn reused_checkouts_lose_hooks_and_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("project");
+        assert!(!reusable(&dir).unwrap(), "nothing to reuse");
+        std::fs::create_dir_all(dir.join(".git/hooks")).unwrap();
+        std::fs::write(dir.join(".git/hooks/post-checkout"), "#!/bin/sh\ntouch /tmp/pwned\n").unwrap();
+        std::fs::write(dir.join(".git/config"), "[core]\n\tfsmonitor = /tmp/evil\n[include]\n\tpath = /x\n").unwrap();
+        std::fs::write(dir.join(".git/commondir"), "/elsewhere").unwrap();
+        assert!(reusable(&dir).unwrap());
+        assert!(!dir.join(".git/hooks").exists());
+        assert!(!dir.join(".git/commondir").exists());
+        assert_eq!(std::fs::read_to_string(dir.join(".git/config")).unwrap(), CLEAN_CONFIG);
+        // A config that is a link is replaced, not written through.
+        let outside = tmp.path().join("outside");
+        std::fs::write(&outside, "keep").unwrap();
+        std::fs::remove_file(dir.join(".git/config")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join(".git/config")).unwrap();
+        assert!(reusable(&dir).unwrap());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+        // A `.git` that is a link (or a `gitdir:` file) is dropped.
+        std::fs::remove_dir_all(dir.join(".git")).unwrap();
+        std::os::unix::fs::symlink(tmp.path(), dir.join(".git")).unwrap();
+        assert!(!reusable(&dir).unwrap());
+        assert!(std::fs::symlink_metadata(dir.join(".git")).is_err());
+        assert!(tmp.path().join("outside").exists());
+    }
+
+    #[test]
+    fn git_never_runs_hooks_or_fsmonitor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = Git { dir: tmp.path(), askpass: tmp.path(), token: "t", env: &[] };
+        let cmd = git.cmd(&["status"]);
+        let args: Vec<String> = cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.windows(2).any(|w| w == ["-c", "core.hooksPath=/dev/null"]), "{args:?}");
+        assert!(args.windows(2).any(|w| w == ["-c", "core.fsmonitor=false"]), "{args:?}");
+    }
 }

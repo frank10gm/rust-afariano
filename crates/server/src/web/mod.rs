@@ -66,6 +66,8 @@ pub fn router(state: Shared) -> Router {
         .route("/{ns}/{name}/-/jobs/{id}", get(ci::job))
         .route("/{ns}/{name}/-/jobs/{id}/raw", get(ci::job_raw))
         .route("/{ns}/{name}/-/jobs/{id}/stream", get(ci::job_stream))
+        .route("/{ns}/{name}/-/jobs/{id}/artifacts", get(ci::job_artifacts))
+        .route("/{ns}/{name}/-/jobs/{id}/artifacts/delete", post(ci::delete_job_artifacts))
         .route("/{ns}/{name}/-/jobs/{id}/{action}", post(ci::job_action))
         .route("/{ns}/{name}/-/settings", get(settings::repo_settings).post(settings::update_repo))
         .route("/{ns}/{name}/-/settings/variables", post(settings::save_variable))
@@ -115,12 +117,22 @@ pub fn router(state: Shared) -> Router {
         .route("/api/v1/repos/{ns}/{name}/pipelines/{iid}", get(api::get_pipeline))
         .route("/api/v1/repos/{ns}/{name}/pipelines/{iid}/{action}", post(api::pipeline_action))
         .route("/api/v1/repos/{ns}/{name}/jobs/{id}/log", get(api::job_log))
+        .route(
+            "/api/v1/repos/{ns}/{name}/jobs/{id}/artifacts",
+            get(api::job_artifacts).delete(api::delete_job_artifacts),
+        )
         .route("/api/v1/repos/{ns}/{name}/jobs/{id}/{action}", post(api::job_action))
         .route("/api/v1/users", get(api::list_users).post(api::create_user))
         .route("/api/v1/users/{user}/tokens", post(api::create_user_token))
         .route("/api/v1/runners", get(api::list_runners).post(api::create_runner))
         .route("/api/v1/runners/{id}", patch(api::patch_runner))
         .layer(DefaultBodyLimit::max(2 << 20))
+        .layer(middleware::map_response(crate::error::json_errors));
+
+    // Artifact archives: streamed to disk, with their own size limit (`artifacts::upload`).
+    let artifacts = Router::new()
+        .route("/api/v1/runner/jobs/{id}/artifacts", get(runner_api::get_artifacts).put(runner_api::put_artifacts))
+        .layer(DefaultBodyLimit::disable())
         .layer(middleware::map_response(crate::error::json_errors));
 
     // Webhook payloads can be larger than API bodies; only their signature is checked.
@@ -133,6 +145,7 @@ pub fn router(state: Shared) -> Router {
         .merge(pages)
         .merge(git)
         .merge(api)
+        .merge(artifacts)
         .merge(hooks)
         .route("/auth/login", get(auth::login))
         .route("/auth/oidc", get(auth::oidc_start))

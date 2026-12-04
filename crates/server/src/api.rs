@@ -16,7 +16,7 @@ use crate::app::{AppState, Shared};
 use crate::auth::{ApiCaller, TokenUser2};
 use crate::error::{AppError, AppResult, bad};
 use crate::models::{JOB_COLS, Job, PIPELINE_COLS, Pipeline, RUNNER_COLS, Repo, Runner, User, Variable};
-use crate::{ops, pipelines, protected};
+use crate::{artifacts, ops, pipelines, protected};
 
 fn require_admin(user: &User) -> AppResult<()> {
     if user.is_admin { Ok(()) } else { Err(AppError::Forbidden) }
@@ -559,6 +559,22 @@ async fn pipeline_json(state: &AppState, repo: &Repo, p: &Pipeline) -> AppResult
     .bind(p.id)
     .fetch_all(&state.db)
     .await?;
+    let kept = artifacts::of_jobs(&state.db, &jobs.iter().map(|j| j.id).collect::<Vec<_>>()).await?;
+    let artifacts_json = |job_id: i64| {
+        kept.iter().find(|a| a.job_id == job_id).map(|a| {
+            json!({
+                "size": a.size,
+                "created_at": a.created_at,
+                "expire_at": a.expire_at,
+                "access": a.access,
+                "status": match a.status() {
+                    artifacts::Status::Available => "available",
+                    artifacts::Status::Expired => "expired",
+                    artifacts::Status::Deleted => "deleted",
+                },
+            })
+        })
+    };
     Ok(json!({
         "iid": p.iid,
         "status": p.status,
@@ -577,6 +593,7 @@ async fn pipeline_json(state: &AppState, repo: &Repo, p: &Pipeline) -> AppResult
             "when": j.when,
             "environment": j.environment,
             "failure_reason": j.failure_reason,
+            "artifacts": artifacts_json(j.id),
             "web_url": format!("{base}/-/jobs/{}", j.id),
         })).collect::<Vec<_>>(),
     }))
@@ -653,6 +670,41 @@ pub async fn job_log(
         text,
     )
         .into_response())
+}
+
+/// `GET /api/v1/repos/{ns}/{name}/jobs/{id}/artifacts`: the job's archive (`.tar.gz`), for
+/// the roles its `artifacts:access` allows (`none`: nobody, administrators included).
+pub async fn job_artifacts(
+    State(state): State<Shared>,
+    TokenUser2(user): TokenUser2,
+    Path((ns, name, id)): Path<(String, String, i64)>,
+) -> AppResult<Response> {
+    let (repo, role) = access::repo(&state, &user, &ns, &name, Role::Read).await?;
+    let job = load_job(&state, &repo, id).await?;
+    let a = artifacts::get(&state.db, job.id).await?.ok_or(AppError::NotFound)?;
+    if !artifacts::may_download(a.access(), role) {
+        return Err(artifacts::denied(a.access()));
+    }
+    let resp = artifacts::response(&state, &a, &job.name).await?;
+    tracing::info!(job = job.id, user = %user.email, "artifacts downloaded through the API");
+    Ok(resp)
+}
+
+/// `DELETE /api/v1/repos/{ns}/{name}/jobs/{id}/artifacts` (maintain): `204`, or `404` when
+/// there are none (left). Jobs that need them fail from then on.
+pub async fn delete_job_artifacts(
+    State(state): State<Shared>,
+    TokenUser2(user): TokenUser2,
+    Path((ns, name, id)): Path<(String, String, i64)>,
+) -> AppResult<StatusCode> {
+    let (repo, _) = access::repo(&state, &user, &ns, &name, Role::Maintain).await?;
+    let job = load_job(&state, &repo, id).await?;
+    if !artifacts::delete(&state, job.id).await? {
+        return Err(AppError::NotFound);
+    }
+    tracing::warn!(job = job.id, user = %user.email, "artifacts deleted through the API");
+    state.pipeline_changed(repo.id, job.pipeline_id);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `POST /api/v1/repos/{ns}/{name}/jobs/{id}/{play|retry|cancel}` (write). Answers
@@ -788,6 +840,7 @@ fn runner_json(r: &Runner) -> Value {
         "platform": r.platform,
         "executor": r.executor,
         "version": r.version,
+        "features": r.features,
     })
 }
 

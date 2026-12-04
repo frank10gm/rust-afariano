@@ -6,7 +6,10 @@ use rust_afariano_proto::{ImageSpec, ServiceSpec, Variable};
 
 use crate::extends::Resolver;
 use crate::yaml::{self, Map, Value};
-use crate::{Context, Environment, Error, FormVariable, Job, Outcome, Plan, When, duration, expr};
+use crate::{
+    Artifacts, ArtifactsAccess, ArtifactsWhen, Context, DEFAULT_ARTIFACTS_EXPIRE_SECS, Environment, Error,
+    FormVariable, Job, Outcome, Plan, When, duration, expr,
+};
 
 /// Top-level keys that are not jobs.
 const TOP_LEVEL_KEYWORDS: &[&str] = &[
@@ -45,6 +48,7 @@ const JOB_KEYS: &[&str] = &[
     "interruptible",
     "retry",
     "dependencies",
+    "artifacts",
 ];
 
 /// Harmless here: accepted and ignored.
@@ -55,7 +59,6 @@ const IGNORED_JOB_KEYS: &[&str] = &["coverage", "manual_confirmation"];
 const UNSUPPORTED_JOB_KEYS: &[&str] = &[
     "trigger",
     "parallel",
-    "artifacts",
     "cache",
     "pages",
     "publish",
@@ -73,8 +76,8 @@ const UNSUPPORTED_JOB_KEYS: &[&str] = &[
 ];
 
 const DEFAULT_KEYS: &[&str] =
-    &["image", "services", "before_script", "after_script", "tags", "timeout", "interruptible", "retry"];
-const UNSUPPORTED_DEFAULT_KEYS: &[&str] = &["artifacts", "cache", "hooks", "id_tokens", "identity"];
+    &["image", "services", "before_script", "after_script", "tags", "timeout", "interruptible", "retry", "artifacts"];
+const UNSUPPORTED_DEFAULT_KEYS: &[&str] = &["cache", "hooks", "id_tokens", "identity"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WhenRaw {
@@ -115,6 +118,8 @@ struct RefFilter {
 struct Need {
     job: String,
     optional: bool,
+    /// `needs:artifacts` (default true): download that job's artifacts.
+    artifacts: bool,
 }
 
 /// A job after `extends`, defaults and static validation, before rules.
@@ -141,6 +146,9 @@ struct RawJob {
     timeout_secs: Option<u64>,
     interruptible: bool,
     retry: u32,
+    artifacts: Option<Artifacts>,
+    /// `dependencies:` as written (validated against the file, not yet the pipeline).
+    dependencies: Option<Vec<String>>,
 }
 
 fn invalid(msg: impl Into<String>) -> Error {
@@ -196,6 +204,7 @@ pub fn plan(src: &str, ctx: &Context) -> Result<Outcome, Error> {
             }
         }
     }
+    check_dependencies(&raw_jobs)?;
 
     // workflow
     let mut pipeline_vars = global_vars.clone();
@@ -285,6 +294,8 @@ pub fn plan(src: &str, ctx: &Context) -> Result<Outcome, Error> {
                 timeout_secs: raw.timeout_secs,
                 interruptible: raw.interruptible,
                 retry: raw.retry,
+                artifacts: raw.artifacts,
+                dependencies: raw.dependencies,
             },
             raw.needs,
         ));
@@ -295,6 +306,7 @@ pub fn plan(src: &str, ctx: &Context) -> Result<Outcome, Error> {
     for (job, needs) in &mut planned {
         let Some(needs) = needs.take() else { continue };
         let mut kept = Vec::new();
+        let mut with_artifacts = Vec::new();
         for need in needs {
             match stage_of.get(&need.job) {
                 Some(&idx) if idx > job.stage_idx => {
@@ -304,6 +316,9 @@ pub fn plan(src: &str, ctx: &Context) -> Result<Outcome, Error> {
                     )));
                 }
                 Some(_) => {
+                    if need.artifacts && !with_artifacts.contains(&need.job) {
+                        with_artifacts.push(need.job.clone());
+                    }
                     if !kept.contains(&need.job) {
                         kept.push(need.job);
                     }
@@ -319,6 +334,17 @@ pub fn plan(src: &str, ctx: &Context) -> Result<Outcome, Error> {
             }
         }
         job.needs = Some(kept);
+        // With `needs`, a job downloads from the jobs it needs (GitLab), unless
+        // `dependencies` narrows that down.
+        if job.dependencies.is_none() {
+            job.dependencies = Some(with_artifacts);
+        }
+    }
+    for (job, _) in &mut planned {
+        if let Some(deps) = &mut job.dependencies {
+            // Left out of this pipeline by their rules: nothing to download from them.
+            deps.retain(|d| stage_of.contains_key(d));
+        }
     }
     let mut jobs: Vec<Job> = planned.into_iter().map(|(j, _)| j).collect();
     check_cycles(&jobs)?;
@@ -372,6 +398,31 @@ fn first_match<'r>(rules: &'r [Rule], vars: &BTreeMap<String, String>, what: &st
         }
     }
     Ok(None)
+}
+
+/// `dependencies` name defined jobs that finish before the job starts: listed in its
+/// `needs` when it has some (GitLab: "should be part of needs"), else in an earlier stage.
+fn check_dependencies(jobs: &[RawJob]) -> Result<(), Error> {
+    let stage_of: HashMap<&str, usize> = jobs.iter().map(|j| (j.name.as_str(), j.stage_idx)).collect();
+    for job in jobs {
+        for dep in job.dependencies.iter().flatten() {
+            let what = format!("job `{}`: `dependencies` names `{dep}`", job.name);
+            let Some(&idx) = stage_of.get(dep.as_str()) else {
+                return Err(invalid(format!("{what}, which is not defined")));
+            };
+            match &job.needs {
+                Some(needs) if !needs.iter().any(|n| n.job == *dep) => {
+                    return Err(invalid(format!("{what}, which must also be in its `needs`")));
+                }
+                Some(_) => {}
+                None if idx >= job.stage_idx => {
+                    return Err(invalid(format!("{what}, which is not in an earlier stage")));
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_cycles(jobs: &[Job]) -> Result<(), Error> {
@@ -530,18 +581,11 @@ fn parse_job(name: &str, map: &Map, stages: &[String]) -> Result<RawJob, Error> 
         }
     }
 
-    if let Some(deps) = map.get("dependencies") {
-        match deps {
-            Value::Seq(items) if items.is_empty() => {}
-            Value::Null => {}
-            _ => {
-                return Err(err(
-                    "dependencies",
-                    "is not supported (there are no artifacts to pass between jobs)".into(),
-                ));
-            }
-        }
-    }
+    let dependencies = match map.get("dependencies") {
+        None | Some(Value::Null) => None,
+        Some(v @ Value::Seq(_)) => Some(parse_string_list(Some(v), name, "dependencies")?),
+        Some(other) => return Err(err("dependencies", format!("must be a list of job names, got {}", other.kind()))),
+    };
 
     let stage = match map.get("stage") {
         None | Some(Value::Null) => "test".to_string(),
@@ -610,7 +654,126 @@ fn parse_job(name: &str, map: &Map, stages: &[String]) -> Result<RawJob, Error> 
             }
         },
         retry: parse_retry(map.get("retry"), name)?,
+        artifacts: parse_artifacts(map.get("artifacts"), name)?,
+        dependencies,
     })
+}
+
+/// `artifacts:`. `None` when it keeps no path (`{}`, or only reports).
+fn parse_artifacts(v: Option<&Value>, job: &str) -> Result<Option<Artifacts>, Error> {
+    let m = match v {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Map(m)) => m,
+        Some(other) => {
+            return Err(invalid(format!("job `{job}`: `artifacts` must be a mapping, got {}", other.kind())));
+        }
+    };
+    let err = |key: &str, msg: String| invalid(format!("job `{job}`: `artifacts:{key}` {msg}"));
+    for key in m.keys() {
+        match key {
+            "paths" | "exclude" | "expire_in" | "when" | "name" | "access" | "public" | "reports" | "untracked" => {}
+            // Only labels a link on GitLab's merge request page.
+            "expose_as" => {}
+            other => return Err(invalid(format!("job `{job}`: unknown key `artifacts:{other}`"))),
+        }
+    }
+    match m.get("untracked") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+        Some(Value::Bool(true)) => {
+            return Err(err("untracked", "is not supported (list the files in `artifacts:paths`)".into()));
+        }
+        Some(other) => return Err(err("untracked", format!("must be true or false, got {}", other.kind()))),
+    }
+    match m.get("reports") {
+        None | Some(Value::Null) => {}
+        Some(Value::Map(reports)) => {
+            // Test, coverage and scan reports only feed GitLab's merge request widgets, so
+            // they are ignored; `dotenv` passes variables to later jobs, which would
+            // silently not happen.
+            if reports.contains_key("dotenv") {
+                return Err(err("reports:dotenv", "is not supported (it passes variables to later jobs)".into()));
+            }
+        }
+        Some(other) => return Err(err("reports", format!("must be a mapping, got {}", other.kind()))),
+    }
+    let paths = artifact_paths(m.get("paths"), job, "paths")?;
+    let exclude = artifact_paths(m.get("exclude"), job, "exclude")?;
+    let expire_in_secs = match m.get("expire_in") {
+        None | Some(Value::Null) => Some(DEFAULT_ARTIFACTS_EXPIRE_SECS),
+        Some(v) => {
+            let text =
+                v.scalar_string().ok_or_else(|| err("expire_in", format!("must be a duration, got {}", v.kind())))?;
+            if text.trim().eq_ignore_ascii_case("never") {
+                None
+            } else {
+                Some(
+                    duration::parse(&text)
+                        .ok_or_else(|| err("expire_in", format!("`{text}` is not a duration (or `never`)")))?,
+                )
+            }
+        }
+    };
+    let when = match m.get("when") {
+        None | Some(Value::Null) => ArtifactsWhen::OnSuccess,
+        Some(v) => match v.as_str() {
+            Some("on_success") => ArtifactsWhen::OnSuccess,
+            Some("on_failure") => ArtifactsWhen::OnFailure,
+            Some("always") => ArtifactsWhen::Always,
+            _ => return Err(err("when", "must be on_success, on_failure or always".into())),
+        },
+    };
+    let name = match m.get("name") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.scalar_string().ok_or_else(|| err("name", format!("must be a string, got {}", v.kind())))?)
+            .filter(|s| !s.trim().is_empty()),
+    };
+    let access = match (m.get("access"), m.get("public")) {
+        (Some(_), Some(_)) => {
+            return Err(invalid(format!(
+                "job `{job}`: use either `artifacts:access` or `artifacts:public` (deprecated), not both"
+            )));
+        }
+        (Some(v), None) => v
+            .as_str()
+            .and_then(ArtifactsAccess::parse)
+            .ok_or_else(|| err("access", "must be all, developer, maintainer or none".into()))?,
+        // GitLab's older spelling: `public: false` is `access: developer`.
+        (None, Some(Value::Bool(true))) => ArtifactsAccess::All,
+        (None, Some(Value::Bool(false))) => ArtifactsAccess::Developer,
+        (None, Some(other)) => return Err(err("public", format!("must be true or false, got {}", other.kind()))),
+        (None, None) => ArtifactsAccess::All,
+    };
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Artifacts { paths, exclude, expire_in_secs, when, name, access }))
+}
+
+/// `artifacts:paths` / `artifacts:exclude`: relative to the project directory, or under
+/// `$CI_PROJECT_DIR`, and never through `..`. The runner checks again after expanding
+/// variables.
+fn artifact_paths(v: Option<&Value>, job: &str, key: &str) -> Result<Vec<String>, Error> {
+    let list = parse_string_list(v, job, &format!("artifacts:{key}"))?;
+    list.into_iter()
+        .map(|raw| {
+            let p = raw.trim();
+            let bad = |why: &str| invalid(format!("job `{job}`: `artifacts:{key}` entry `{p}` {why}"));
+            if p.is_empty() {
+                return Err(invalid(format!("job `{job}`: `artifacts:{key}` entries must not be empty")));
+            }
+            let rel = match p.strip_prefix("${CI_PROJECT_DIR}").or_else(|| p.strip_prefix("$CI_PROJECT_DIR")) {
+                Some(rest) if rest.is_empty() || rest.starts_with('/') => rest,
+                _ if p.starts_with('/') || p.starts_with('~') => {
+                    return Err(bad("must be relative to the project directory"));
+                }
+                _ => p,
+            };
+            if rel.split('/').any(|c| c == "..") {
+                return Err(bad("must not leave the project directory (`..`)"));
+            }
+            Ok(p.to_string())
+        })
+        .collect()
 }
 
 fn parse_when(v: &Value, what: &str) -> Result<WhenRaw, Error> {
@@ -713,7 +876,7 @@ fn parse_needs(v: &Value, job: &str) -> Result<Vec<Need>, Error> {
     items
         .iter()
         .map(|item| match item {
-            Value::Str(s) => Ok(Need { job: s.clone(), optional: false }),
+            Value::Str(s) => Ok(Need { job: s.clone(), optional: false, artifacts: true }),
             Value::Map(m) => {
                 for key in m.keys() {
                     match key {
@@ -731,17 +894,14 @@ fn parse_needs(v: &Value, job: &str) -> Result<Vec<Need>, Error> {
                     .and_then(Value::scalar_string)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| invalid(format!("job `{job}`: each `needs` entry needs a `job`")))?;
-                let optional = match m.get("optional") {
-                    None | Some(Value::Null) => false,
-                    Some(Value::Bool(b)) => *b,
+                let flag = |key: &str, default: bool| match m.get(key) {
+                    None | Some(Value::Null) => Ok(default),
+                    Some(Value::Bool(b)) => Ok(*b),
                     Some(other) => {
-                        return Err(invalid(format!(
-                            "job `{job}`: `needs:optional` must be true or false, got {}",
-                            other.kind()
-                        )));
+                        Err(invalid(format!("job `{job}`: `needs:{key}` must be true or false, got {}", other.kind())))
                     }
                 };
-                Ok(Need { job: name, optional })
+                Ok(Need { job: name, optional: flag("optional", false)?, artifacts: flag("artifacts", true)? })
             }
             other => {
                 Err(invalid(format!("job `{job}`: `needs` entries must be names or mappings, got {}", other.kind())))

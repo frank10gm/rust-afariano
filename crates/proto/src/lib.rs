@@ -9,8 +9,17 @@
 //! | `POST /api/v1/runner/jobs/request` | runner token | [`RunnerHello`] → `200` [`JobSpec`] or `204` (long poll, ≤ [`REQUEST_LONG_POLL_SECS`]) |
 //! | `PUT /api/v1/runner/jobs/{id}/log?offset=N` | job token | raw log bytes → [`LogAck`] (`409` + [`LogAck`] when `N` ≠ server size) |
 //! | `POST /api/v1/runner/jobs/{id}/finish` | job token | [`JobResult`] → `204` |
+//! | `GET /api/v1/runner/jobs/{id}/artifacts` | job token of a job that depends on `{id}` | → the archive of job `{id}` (`404` outside the job's dependencies, `410` expired or deleted) |
+//! | `PUT /api/v1/runner/jobs/{id}/artifacts` | job token of `{id}` | the archive → `201` [`ArtifactsUploaded`] (`413` beyond [`ArtifactsUpload::max_size`]) |
 //!
 //! The runner clones with HTTPS basic auth: user [`CI_GIT_USER`], password = job token.
+//!
+//! **Features.** A runner lists what it can do beyond the basics in
+//! [`RunnerHello::features`]. Runners from before artifacts send none (the field is
+//! new, and missing means empty), and the server gives them no job that needs one:
+//! a job that uploads or downloads artifacts waits for a runner with
+//! [`FEATURE_ARTIFACTS`]. New fields of [`JobSpec`] only ever reach runners that
+//! declared the feature they belong to.
 
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +37,12 @@ pub const REQUEST_LONG_POLL_SECS: u64 = 25;
 pub const MAX_LOG_CHUNK: usize = 1024 * 1024;
 /// A job log is cut (and the job keeps running) beyond this size.
 pub const MAX_LOG_SIZE: u64 = 16 * 1024 * 1024;
+/// [`RunnerHello::features`] entry: the runner downloads [`JobSpec::dependencies`] and
+/// uploads [`JobSpec::artifacts`].
+pub const FEATURE_ARTIFACTS: &str = "artifacts";
+/// Content type of artifact archives: a gzip-compressed tar, paths relative to the
+/// project directory.
+pub const ARTIFACTS_CONTENT_TYPE: &str = "application/gzip";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunnerHello {
@@ -38,6 +53,10 @@ pub struct RunnerHello {
     /// `docker` or `shell`.
     pub executor: String,
     pub hostname: String,
+    /// What the runner can do beyond the basics, e.g. [`FEATURE_ARTIFACTS`]. Older
+    /// runners do not send it.
+    #[serde(default)]
+    pub features: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,6 +139,60 @@ pub struct JobSpec {
     /// `CI_PROJECT_DIR`, `CI_BUILDS_DIR` and `CI_RUNNER_*` itself.
     pub variables: Vec<Variable>,
     pub timeout_secs: u64,
+    /// Artifacts of earlier jobs to download and extract into the project directory,
+    /// in this order, after the checkout and before the script. Only for runners with
+    /// [`FEATURE_ARTIFACTS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<ArtifactDownload>,
+    /// Files to collect and upload after the script (and `after_script`). Only for
+    /// runners with [`FEATURE_ARTIFACTS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts: Option<ArtifactsUpload>,
+}
+
+/// The artifacts of one earlier job of the same pipeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactDownload {
+    /// `GET /api/v1/runner/jobs/{job_id}/artifacts`, with the downloading job's token.
+    pub job_id: i64,
+    pub job_name: String,
+    /// Archive size in bytes and its SHA-256 (lowercase hex): the runner checks both
+    /// before extracting.
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// `artifacts:when`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactsWhen {
+    OnSuccess,
+    OnFailure,
+    Always,
+}
+
+/// What the job keeps (`artifacts:` of `.gitlab-ci.yml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactsUpload {
+    /// Globs relative to the project directory (`*`, `?`, `[a-z]`, `{a,b}`, `**` for any
+    /// depth); a directory matched counts with everything in it. `$VAR`s are expanded by
+    /// the runner with the job's variables. Nothing may lead out of the project directory.
+    pub paths: Vec<String>,
+    /// Globs of files left out, matched against each path on its own (not recursive).
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    pub when: ArtifactsWhen,
+    /// Largest archive the server accepts, in bytes.
+    pub max_size: u64,
+}
+
+/// Answer to an artifacts upload.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactsUploaded {
+    pub size: u64,
+    pub sha256: String,
+    /// RFC 3339, or `None`: kept until deleted.
+    pub expire_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -144,6 +217,8 @@ pub enum FailureReason {
     ScriptFailure,
     JobTimeout,
     RunnerSystemFailure,
+    /// The artifacts of a job this one depends on are gone (expired or deleted).
+    MissingDependencyFailure,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,6 +236,52 @@ impl FailureReason {
             Self::ScriptFailure => "script_failure",
             Self::JobTimeout => "job_timeout",
             Self::RunnerSystemFailure => "runner_system_failure",
+            Self::MissingDependencyFailure => "missing_dependency_failure",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runners from before artifacts send no `features`, and must still be understood.
+    #[test]
+    fn hello_without_features_means_none() {
+        let old = r#"{"version":"0.5.0","platform":"macos-aarch64","executor":"shell","hostname":"studio"}"#;
+        let hello: RunnerHello = serde_json::from_str(old).unwrap();
+        assert!(hello.features.is_empty());
+    }
+
+    /// A job without artifacts serialises exactly as before, so old runners see nothing new.
+    #[test]
+    fn job_spec_without_artifacts_has_no_new_fields() {
+        let spec = JobSpec {
+            id: 1,
+            token: "rfj_x".into(),
+            name: "build".into(),
+            stage: "build".into(),
+            pipeline_id: 1,
+            project_path: "a/b".into(),
+            git: GitSpec {
+                url: "https://h/a/b.git".into(),
+                sha: "0".repeat(40),
+                ref_name: "main".into(),
+                ref_is_tag: false,
+                depth: 20,
+                strategy: "fetch".into(),
+            },
+            image: None,
+            services: Vec::new(),
+            before_script: Vec::new(),
+            script: vec!["true".into()],
+            after_script: Vec::new(),
+            variables: Vec::new(),
+            timeout_secs: 60,
+            dependencies: Vec::new(),
+            artifacts: None,
+        };
+        let json = serde_json::to_string(&spec).unwrap();
+        assert!(!json.contains("artifacts") && !json.contains("dependencies"), "{json}");
     }
 }

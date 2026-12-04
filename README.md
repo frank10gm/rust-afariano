@@ -41,6 +41,11 @@ whole service had to fit in 200 MB. It now runs there, next to other apps.
   can run or retry a deployment to `production` (being an administrator is not enough),
   and the job knows who ran it (`GITLAB_USER_*`), like GitLab's protected environments
   or a Jenkins `input` step with `submitter`.
+- **Artifacts that stay where they belong.** A `plan` job keeps its Terraform plan, the
+  manual `apply` played half an hour later applies exactly that plan. With
+  `artifacts:access: none` nobody can download it, administrators included, only the
+  jobs of the same pipeline that need it; `expire_in` sets how long the approval may
+  take.
 - **Sign in your way.** Local accounts with passwords, single sign-on through any
   OpenID Connect provider (Keycloak, Authentik, Authelia, Zitadel, Google…), or both.
 - **A UI that feels familiar.** Code browser, commits and diffs, pipeline graph, live
@@ -150,7 +155,7 @@ silently doing something else.
 |---|---|
 | `stages` (with `.pre` / `.post`), `needs`, `workflow:rules` | `include` |
 | `rules: if / when / allow_failure / variables` | `rules: changes / exists` |
-| `only` / `except` (refs, `branches`, `tags`, regex) | `artifacts`, `cache`, `dependencies` |
+| `only` / `except` (refs, `branches`, `tags`, regex) | `cache` |
 | `extends`, hidden jobs, YAML anchors and `<<` merge keys | `parallel`, `trigger`, child pipelines |
 | `default`, `image` (with `entrypoint`), `services` (alias, command, variables) | `pages`, `release`, `secrets` |
 | `before_script`, `script`, `after_script` | `when: delayed` |
@@ -162,9 +167,18 @@ silently doing something else.
 | Protected environments: deployers per environment name or `*` pattern | Approval rules, deployment tiers, groups as deployers |
 | Predefined `CI_*` variables, `CI_JOB_TOKEN`, `CI_REPOSITORY_URL`, `CI_JOB_MANUAL` | |
 | `GITLAB_USER_*` of who ran or retried a job (or a job it waits on), else of who started the pipeline | |
+| `artifacts: paths / exclude / expire_in / when / name / access` (also in `default`), `public` | `artifacts: untracked / reports:dotenv`; other `reports` and `expose_as` are ignored |
+| `dependencies`, `needs: [{job, artifacts}]` | Keeping the latest artifacts of a ref past `expire_in` |
 
 Rule expressions support `==`, `!=`, `=~`, `!~`, `&&`, `||`, `!`, parentheses,
 `null` and `/regex/i`.
+
+Artifacts work as in GitLab, with a few differences listed in
+[docs/DESIGN.md](docs/DESIGN.md#artifacts): archives are gzip-compressed tar files
+(`.tar.gz`, not zip), a job whose dependency's artifacts expired or were deleted fails
+with `missing_dependency_failure` (so `expire_in` on a plan is also the time limit for
+playing the manual job that applies it), and only runners of this version or later
+take jobs with artifacts: older ones keep running all other jobs.
 
 ## Signing in
 
@@ -197,20 +211,21 @@ All settings are environment variables (or the same-named flags, see
 | `RUST_AFARIANO_OIDC_NAME` | `single sign-on` | Label of the sign-in button |
 | `RUST_AFARIANO_ALLOWED_EMAILS` | | Emails or `*@domain` that get an account on first SSO sign-in |
 | `RUST_AFARIANO_SECRET_KEY` | generated | 32 bytes, base64. Encrypts CI/CD variables. If unset, a key is created in the data directory: back it up together with the database |
-| `RUST_AFARIANO_DATA_DIR` | `./data` | Repositories, job logs, SSH host key |
+| `RUST_AFARIANO_DATA_DIR` | `./data` | Repositories, job logs, job artifacts, SSH host key |
 | `RUST_AFARIANO_HTTP_ADDR` | `127.0.0.1:8080` | `0.0.0.0:8080` in the container image |
 | `RUST_AFARIANO_SSH_ADDR` | `0.0.0.0:2222` | Empty disables SSH |
 | `RUST_AFARIANO_SSH_PUBLIC_PORT` | `2222` | Port shown in clone URLs |
 | `RUST_AFARIANO_MAX_PACKS` | `2` | Clones and repacks allowed at the same time |
 | `RUST_AFARIANO_MIRROR_INTERVAL` | `300` | Seconds between two checks of a pull mirror's upstream; `0` turns polling off (webhooks and *Run pipeline* still fetch) |
 | `RUST_AFARIANO_SESSION_TTL_HOURS` | `720` | |
+| `RUST_AFARIANO_ARTIFACTS_MAX_SIZE_MB` | `100` | Largest artifacts archive (compressed) one job may upload; a larger one fails the job |
 | `RUST_AFARIANO_LOG` | `info` | Log filter, e.g. `debug,sqlx=warn` |
 
 ## API
 
 Personal access tokens (`Authorization: Bearer rfp_…`) work with a JSON API that
 covers what the web UI does: repositories and their settings, members, CI/CD
-variables, pipelines and jobs (logs, play, retry, cancel) and, for administrators,
+variables, pipelines and jobs (logs, artifacts, play, retry, cancel) and, for administrators,
 users, service-account tokens and runners. Reference: [docs/API.md](docs/API.md).
 
 ```sh

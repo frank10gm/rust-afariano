@@ -42,6 +42,8 @@ pub struct AppState {
     pub oidc: tokio::sync::Mutex<Option<crate::auth::OidcProvider>>,
     /// Mirrors with a background sync waiting to start (webhooks coalesce into it).
     pub mirror_queued: Mutex<HashSet<i64>>,
+    /// Artifact uploads under way.
+    pub artifact_uploads: crate::artifacts::Uploads,
     /// Pipelines whose status changed, for the commit status worker.
     pub status_tx: tokio::sync::mpsc::UnboundedSender<i64>,
     pub status_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<i64>>>,
@@ -63,6 +65,7 @@ impl AppState {
         let (status_tx, status_rx) = tokio::sync::mpsc::unbounded_channel();
         Ok(Self {
             mirror_queued: Mutex::new(HashSet::new()),
+            artifact_uploads: Default::default(),
             status_tx,
             status_rx: Mutex::new(Some(status_rx)),
             pipeline_events: broadcast::channel(256).0,

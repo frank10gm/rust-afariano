@@ -19,6 +19,19 @@ All notable changes to this project are documented here. The format follows
   are not held back.
 - `CI_JOB_MANUAL=true` in manual jobs.
 - The job page shows who played or retried a job.
+- Job artifacts, like GitLab's: `artifacts: paths / exclude / expire_in / when / name /
+  access` (also in `default:`), `dependencies`, and `needs: [{job, artifacts}]`. A job
+  keeps files after its script, and the later jobs of the same pipeline that depend on
+  it get them before theirs, from the latest run of a retried job. `access: none` keeps
+  them from every person, administrators included: a Terraform plan with a token in it
+  reaches only the `apply` job. `expire_in` (default 30 days) removes them; a job that
+  needs expired or deleted artifacts fails with `missing_dependency_failure` and a log
+  line naming the job, so `expire_in` also limits how long a manual `apply` may wait.
+  A dependency retried after its dependent was played makes it wait for the new run
+  (never the old plan). The job page shows size, expiry and who may download, with *Download* and, for
+  maintainers, *Delete*; the API has `GET`/`DELETE …/jobs/{id}/artifacts` and an
+  `artifacts` entry per job in pipeline JSON. Archives are `.tar.gz`, at most
+  `RUST_AFARIANO_ARTIFACTS_MAX_SIZE_MB` (default 100) compressed.
 
 ### Changed
 
@@ -28,6 +41,9 @@ All notable changes to this project are documented here. The format follows
 - A pipeline a job starts with its `CI_JOB_TOKEN` runs as the account the job runs for:
   who played or retried it (or retried a job it waits on), else (as before) who started
   the job's pipeline.
+- The runner runs git with hooks and fsmonitor turned off, and a checkout it reuses gets
+  a fresh `.git/config` and no `.git/hooks`: nothing a job left in `.git` runs or
+  applies in a later job.
 
 ### Upgrading
 
@@ -36,6 +52,16 @@ Migration 7 adds the tables `protected_environments` and
 protected environments behaves as before. To roll back:
 `DROP TABLE protected_environment_deployers, protected_environments;
 DELETE FROM _sqlx_migrations WHERE version = 7;`
+
+Migration 8 adds the table `job_artifacts` and the column `runners.features`; nothing
+existing changes. Archives go to `<data dir>/artifacts`. Upgrade runners to use
+artifacts: a runner says it supports them when it asks for work, and older runners
+(0.8.0 and before) keep taking every other job, while jobs with `artifacts:` or with
+artifacts to download wait for an upgraded runner (their page says so). Pipelines with
+`artifacts:` or `dependencies` used to fail at creation; they now run. To roll back
+(after the migrations of later versions): `DROP TABLE job_artifacts; ALTER TABLE
+runners DROP COLUMN features; DELETE FROM _sqlx_migrations WHERE version = 8;`, then
+remove `<data dir>/artifacts`.
 
 ## [0.8.0] - 2026-11-10
 

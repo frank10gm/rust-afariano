@@ -11,6 +11,7 @@ mod access;
 mod accounts;
 mod api;
 mod app;
+mod artifacts;
 mod auth;
 mod commit_status;
 mod config;
@@ -87,6 +88,9 @@ async fn run(cfg: Config) -> anyhow::Result<()> {
     }
     tokio::spawn(pipelines::reaper(state.clone()));
     mirror::clean_tmp(&state.cfg.data_dir);
+    if let Err(e) = artifacts::sweep(&state).await {
+        tracing::warn!("cleaning the artifacts directory: {e:#}");
+    }
     tokio::spawn(mirror::poller(state.clone()));
     tokio::spawn(commit_status::worker(state.clone()));
 

@@ -22,6 +22,18 @@ pub enum AppError {
     /// Another server we depend on (a mirror's upstream) failed.
     #[error("{0}")]
     BadGateway(String),
+    /// It existed and is gone for good (`410`), e.g. expired artifacts.
+    #[error("{0}")]
+    Gone(String),
+    /// A body over a limit (`413`), e.g. artifacts beyond the configured size.
+    #[error("{0}")]
+    TooLarge(String),
+    /// The same thing is already under way (`409`), e.g. an upload of the same job.
+    #[error("{0}")]
+    Conflict(String),
+    /// Too much going on right now; worth trying again later (`503`).
+    #[error("{0}")]
+    Busy(String),
     /// A git request refused with a reason the git client prints (`remote: …`).
     #[error("{0}")]
     GitRefused(String),
@@ -62,6 +74,10 @@ impl IntoResponse for AppError {
             Self::Denied(m) => (StatusCode::FORBIDDEN, m.clone()),
             Self::BadRequest(m) => (StatusCode::BAD_REQUEST, m.clone()),
             Self::BadGateway(m) => (StatusCode::BAD_GATEWAY, m.clone()),
+            Self::Gone(m) => (StatusCode::GONE, m.clone()),
+            Self::TooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, m.clone()),
+            Self::Conflict(m) => (StatusCode::CONFLICT, m.clone()),
+            Self::Busy(m) => (StatusCode::SERVICE_UNAVAILABLE, m.clone()),
             Self::Unauthorized => (StatusCode::UNAUTHORIZED, "Unauthorized".to_string()),
             Self::GitRefused(m) => {
                 return (
@@ -96,6 +112,7 @@ impl IntoResponse for AppError {
                 404 => "Not found",
                 403 => "Not allowed",
                 401 => "Sign in needed",
+                410 => "No longer here",
                 400 => "Something is off",
                 _ => "Server error",
             },

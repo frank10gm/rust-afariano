@@ -85,6 +85,10 @@ pub struct Config {
     /// Session lifetime in hours.
     #[arg(long, env = "RUST_AFARIANO_SESSION_TTL_HOURS", default_value_t = 24 * 30)]
     pub session_ttl_hours: i64,
+
+    /// Largest artifacts archive (compressed) one job may upload, in MiB.
+    #[arg(long, env = "RUST_AFARIANO_ARTIFACTS_MAX_SIZE_MB", default_value_t = 100)]
+    pub artifacts_max_size_mb: u64,
 }
 
 fn trim_url(u: &mut Option<String>) {
@@ -122,9 +126,15 @@ impl Config {
         std::fs::create_dir_all(self.data_dir.join("repos"))
             .and_then(|_| std::fs::create_dir_all(self.data_dir.join("logs")))
             .and_then(|_| std::fs::create_dir_all(self.data_dir.join("tmp")))
+            .and_then(|_| std::fs::create_dir_all(self.data_dir.join("artifacts")))
             .with_context(|| format!("creating {}", self.data_dir.display()))?;
         self.data_dir = self.data_dir.canonicalize()?;
         Ok(self)
+    }
+
+    /// [`Self::artifacts_max_size_mb`] in bytes.
+    pub fn artifacts_max_size(&self) -> u64 {
+        self.artifacts_max_size_mb.saturating_mul(1024 * 1024)
     }
 
     pub fn oidc_enabled(&self) -> bool {

@@ -40,6 +40,11 @@ pub struct TestApp {
 
 /// A fresh database and server, or `None` (after a note) when no test database is configured.
 pub async fn app() -> Option<TestApp> {
+    app_with(&[]).await
+}
+
+/// [`app`] with more server options (`["--artifacts-max-size-mb", "1"]`).
+pub async fn app_with(extra: &[&str]) -> Option<TestApp> {
     let Ok(base) = std::env::var(ENV) else {
         eprintln!("skipped: set {ENV} to run the database tests (see src/testdb.rs)");
         return None;
@@ -61,7 +66,7 @@ pub async fn app() -> Option<TestApp> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let url = format!("http://{}", listener.local_addr().expect("addr"));
     let dir = std::env::temp_dir().join(&db_name);
-    let cfg = Config::parse_from([
+    let mut args = vec![
         "rust-afariano",
         "--database-url",
         "postgres://unused",
@@ -71,9 +76,9 @@ pub async fn app() -> Option<TestApp> {
         dir.to_str().expect("utf-8 temp dir"),
         "--ssh-addr",
         "",
-    ])
-    .validate()
-    .expect("config");
+    ];
+    args.extend_from_slice(extra);
+    let cfg = Config::parse_from(args).validate().expect("config");
     let state = Arc::new(AppState::new(cfg, db).expect("state"));
     let router = crate::web::router(state.clone());
     tokio::spawn(async move { axum::serve(listener, router).await.expect("serve") });
@@ -196,20 +201,32 @@ impl TestApp {
     }
 
     pub async fn runner(&self, admin: &User) -> Runner {
-        let (id, _) = crate::ops::create_runner(&self.state, admin, "test", Vec::new(), true)
+        self.runner_with_token(admin).await.0
+    }
+
+    /// A runner and its token (for the runner API).
+    pub async fn runner_with_token(&self, admin: &User) -> (Runner, String) {
+        let (id, token) = crate::ops::create_runner(&self.state, admin, "test", Vec::new(), true)
             .await
             .expect("runner")
             .expect("valid runner");
-        sqlx::query_as(sql!("SELECT {RUNNER_COLS} FROM runners WHERE id = $1"))
+        let runner = sqlx::query_as(sql!("SELECT {RUNNER_COLS} FROM runners WHERE id = $1"))
             .bind(id)
             .fetch_one(&self.state.db)
             .await
-            .expect("runner row")
+            .expect("runner row");
+        (runner, token)
     }
 
-    /// What the runner gets when it asks for work now.
+    /// What the runner (of this version, with artifacts) gets when it asks for work now.
     pub async fn take(&self, runner: &Runner) -> Option<proto::JobSpec> {
-        pipelines::assign(&self.state, runner).await.expect("assign")
+        self.take_as(runner, &[proto::FEATURE_ARTIFACTS]).await
+    }
+
+    /// What a runner that declares `features` gets (`&[]`: one from before artifacts).
+    pub async fn take_as(&self, runner: &Runner, features: &[&str]) -> Option<proto::JobSpec> {
+        let features: Vec<String> = features.iter().map(|f| f.to_string()).collect();
+        pipelines::assign(&self.state, runner, &features).await.expect("assign")
     }
 
     /// The runner reports the job done.

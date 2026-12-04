@@ -1,5 +1,6 @@
 //! rust-afariano-runner: polls a rust-afariano server and runs CI jobs with Docker or a shell.
 
+mod artifacts;
 mod client;
 mod config;
 mod docker;

@@ -438,6 +438,58 @@ struct JobPage {
     actor_label: &'static str,
     actor: String,
     live: LiveUrl,
+    artifacts: Option<ArtifactView>,
+    /// Why a pending job is not taken, when the server knows; else empty.
+    waiting: String,
+}
+
+/// A job's artifacts on its page: what, until when, for whom.
+struct ArtifactView {
+    size: String,
+    expires: String,
+    /// Expired or deleted: no buttons.
+    gone: bool,
+    access: &'static str,
+    can_download: bool,
+    can_delete: bool,
+    download_url: String,
+    delete_url: String,
+}
+
+impl ArtifactView {
+    fn new(a: &crate::artifacts::Artifact, role: Role, job_url: &str) -> Self {
+        use crate::artifacts::Status;
+        let status = a.status();
+        let expires = match (status, a.expire_at) {
+            (Status::Deleted, _) => "Deleted".to_string(),
+            (Status::Expired, Some(t)) => format!("Expired {}", ago(t)),
+            (Status::Expired, None) => "Expired".to_string(),
+            (Status::Available, None) => "Never".to_string(),
+            (Status::Available, Some(t)) => format!("In {}", until(t)),
+        };
+        let gone = status != Status::Available;
+        Self {
+            size: super::repo::human_size(a.size.max(0) as u64),
+            expires,
+            gone,
+            access: crate::artifacts::access_label(a.access()),
+            can_download: !gone && crate::artifacts::may_download(a.access(), role),
+            can_delete: !gone && role >= Role::Maintain,
+            download_url: format!("{job_url}/artifacts"),
+            delete_url: format!("{job_url}/artifacts/delete"),
+        }
+    }
+}
+
+/// Time left until `t`, roughly ("12 min", "3 h", "29 d").
+fn until(t: chrono::DateTime<chrono::Utc>) -> String {
+    let secs = (t - chrono::Utc::now()).num_seconds().max(0);
+    match secs {
+        0..=59 => "less than a minute".into(),
+        60..=3599 => format!("{} min", secs / 60),
+        3600..=86_399 => format!("{} h", secs / 3600),
+        _ => format!("{} d", secs / 86_400),
+    }
 }
 
 async fn load_job(state: &Shared, repo: &Repo, id: i64) -> AppResult<Job> {
@@ -481,6 +533,10 @@ pub async fn job(
     };
     let rules = protected::Rules::load(&state.db, repo.id).await?;
     let row = JobRow::new(&job, &rp).for_user(&rules, &user);
+    let artifacts = crate::artifacts::get(&state.db, job.id)
+        .await?
+        .map(|a| ArtifactView::new(&a, role, &format!("/{rp}/-/jobs/{}", job.id)));
+    let waiting = crate::artifacts::waiting_reason(&state, &job).await?.unwrap_or_default();
     let spec = &job.spec.0;
     render(JobPage {
         user,
@@ -504,7 +560,42 @@ pub async fn job(
         actor,
         job: row,
         live,
+        artifacts,
+        waiting,
     })
+}
+
+/// `GET /{ns}/{name}/-/jobs/{id}/artifacts`: the archive, for whom `artifacts:access` allows.
+pub async fn job_artifacts(
+    State(state): State<Shared>,
+    CurrentUser(user): CurrentUser,
+    Path((ns, name, id)): Path<(String, String, i64)>,
+) -> AppResult<Response> {
+    let (repo, role) = load_repo(&state, &user, &ns, &name, Role::Read).await?;
+    let job = load_job(&state, &repo, id).await?;
+    let a = crate::artifacts::get(&state.db, job.id).await?.ok_or(AppError::NotFound)?;
+    if !crate::artifacts::may_download(a.access(), role) {
+        return Err(crate::artifacts::denied(a.access()));
+    }
+    let resp = crate::artifacts::response(&state, &a, &job.name).await?;
+    tracing::info!(job = job.id, user = %user.email, "artifacts downloaded");
+    Ok(resp)
+}
+
+/// `POST /{ns}/{name}/-/jobs/{id}/artifacts/delete` (maintain): the file goes now; jobs
+/// that need it fail from then on.
+pub async fn delete_job_artifacts(
+    State(state): State<Shared>,
+    CurrentUser(user): CurrentUser,
+    Path((ns, name, id)): Path<(String, String, i64)>,
+) -> AppResult<Response> {
+    let (repo, _) = load_repo(&state, &user, &ns, &name, Role::Maintain).await?;
+    let job = load_job(&state, &repo, id).await?;
+    if crate::artifacts::delete(&state, job.id).await? {
+        tracing::warn!(job = job.id, user = %user.email, "artifacts deleted");
+        state.pipeline_changed(repo.id, job.pipeline_id);
+    }
+    Ok(Redirect::to(&format!("/{}/-/jobs/{}", repo.path(), job.id)).into_response())
 }
 
 pub async fn job_raw(

@@ -9,6 +9,8 @@ use rust_afariano_proto::{FailureReason, JobOutcome, JobResult, JobSpec, Service
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
+use crate::artifacts;
+use crate::client::Client;
 use crate::config::{Config, Executor, PullPolicy};
 use crate::docker::{self, Docker};
 use crate::git::{self, Checkout};
@@ -111,6 +113,8 @@ pub struct Ctx<'a> {
     pub meta: &'a RunnerMeta,
     pub docker: &'a Docker,
     pub slot: usize,
+    /// The server, for artifacts (`None` in `exec-local`).
+    pub client: Option<&'a Client>,
 }
 
 /// Run the job; never panics on job errors, everything ends up in the result
@@ -128,12 +132,12 @@ pub async fn execute(
     log.line(&format!("  on {} ({})", ctx.meta.name, crate::platform()));
     log.step(&format!("Preparing the \"{}\" executor", exec.as_str()));
 
-    let tmp = match tmp_dir(ctx, spec) {
+    let (tmp, private) = match tmp_dir(ctx, spec) {
         Ok(t) => t,
         Err(e) => return system_failure(log, &e),
     };
-    let mut cleanup = Cleanup::new(ctx.docker, spec.id, &tmp);
-    let result = run_steps(ctx, spec, log, &stopper, local_dir, &tmp, &mut cleanup).await;
+    let mut cleanup = Cleanup::new(ctx.docker, spec.id, &tmp, &private);
+    let result = run_steps(ctx, spec, log, &stopper, local_dir, (&tmp, &private), &mut cleanup).await;
     log.step("Cleaning up project directory and file based variables");
     cleanup.run(exec).await;
 
@@ -155,18 +159,48 @@ pub async fn execute(
     result
 }
 
-fn tmp_dir(ctx: &Ctx<'_>, spec: &JobSpec) -> Result<PathBuf> {
+/// Removes what jobs interrupted by a crash or a kill left in `<builds>/tmp` (file
+/// variables, downloaded artifact archives). At startup, before any job runs.
+pub fn clean_tmp(cfg: &Config) {
+    let root = cfg.builds_dir().join("tmp");
+    let Ok(entries) = std::fs::read_dir(&root) else { return };
+    for e in entries.flatten() {
+        if e.file_name().to_string_lossy().contains("-job-") {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// The job's temporary directory (mounted in its containers) and one for the runner
+/// only (artifact archives), next to it.
+fn tmp_dir(ctx: &Ctx<'_>, spec: &JobSpec) -> Result<(PathBuf, PathBuf)> {
     let root = ctx.cfg.builds_dir().join("tmp");
     // Other host users must not reach file variables.
     create_dir(&root, 0o700)?;
     let tmp = root.join(format!("{}-job-{}", ctx.slot, spec.id));
-    if tmp.exists() {
-        std::fs::remove_dir_all(&tmp)?;
+    let private = root.join(format!("{}-job-{}-private", ctx.slot, spec.id));
+    for dir in [&tmp, &private] {
+        if dir.exists() {
+            std::fs::remove_dir_all(dir)?;
+        }
     }
     // Readable inside containers that run as another user.
     create_dir(&tmp, 0o755)?;
     create_dir(&tmp.join("files"), 0o755)?;
-    Ok(tmp)
+    create_dir(&private, 0o700)?;
+    Ok((tmp, private))
+}
+
+/// The result of a job stopped by its artifacts (and the reason in the log).
+fn artifacts_failure(log: &JobLog, failure: artifacts::Failure) -> JobResult {
+    let (reason, message) = match failure {
+        artifacts::Failure::Stopped(stop) => return stopped(stop),
+        artifacts::Failure::Job(m) => (FailureReason::ScriptFailure, m),
+        artifacts::Failure::System(m) => (FailureReason::RunnerSystemFailure, m),
+        artifacts::Failure::Missing(m) => (FailureReason::MissingDependencyFailure, m),
+    };
+    log.error(&message);
+    JobResult { outcome: JobOutcome::Failed, exit_code: None, failure_reason: Some(reason) }
 }
 
 fn system_failure(log: &JobLog, e: &anyhow::Error) -> JobResult {
@@ -203,7 +237,7 @@ async fn run_steps(
     log: &JobLog,
     stopper: &Stopper,
     local_dir: Option<PathBuf>,
-    tmp: &Path,
+    (tmp, private): (&Path, &Path),
     cleanup: &mut Cleanup<'_>,
 ) -> Result<JobResult> {
     check_project_path(&spec.project_path)?;
@@ -298,6 +332,25 @@ async fn run_steps(
         return Ok(stopped(stop));
     }
 
+    // Before services start: nothing else writes to the project directory meanwhile.
+    cleanup.project = Some(paths.project_host.clone());
+    if !spec.dependencies.is_empty() {
+        log.step("Downloading artifacts");
+        let downloaded = artifacts::download_all(
+            ctx.client,
+            spec,
+            &paths.project_host,
+            private,
+            log,
+            stopper,
+            &mut cleanup.leftovers,
+        )
+        .await;
+        if let Err(f) = downloaded {
+            return Ok(artifacts_failure(log, f));
+        }
+    }
+
     let result = match &docker_job {
         Some(dj) => {
             if let Err(stop) = dj.start_services(log, &vars, stopper, cleanup).await? {
@@ -331,6 +384,36 @@ async fn run_steps(
             Ok(e) if e.code != Some(0) => log.warn(&format!("after_script failed (exit {:?}); ignored", e.code)),
             Ok(_) => {}
             Err(e) => log.warn(&format!("after_script could not run: {e:#}")),
+        }
+    }
+
+    if let Some(art) = &spec.artifacts
+        && artifacts::wanted(art.when, result.outcome)
+    {
+        log.step(match result.outcome {
+            JobOutcome::Success => "Uploading artifacts for successful job",
+            _ => "Uploading artifacts for failed job",
+        });
+        if docker_job.is_some() {
+            // Services still run with the project directory mounted: nothing may change
+            // it while it is read.
+            ctx.docker.remove_job_containers(&cleanup.label).await;
+        }
+        let project = artifacts::Project { host: &paths.project_host, in_job: &paths.project, vars: &vars, private };
+        let uploaded =
+            artifacts::upload(ctx.client, spec, art, &project, log, stopper.cancel.clone(), &mut cleanup.leftovers)
+                .await;
+        if let Err(f) = uploaded {
+            // An earlier failure stays the job's result.
+            if result.outcome == JobOutcome::Success {
+                return Ok(artifacts_failure(log, f));
+            }
+            match f {
+                artifacts::Failure::Job(m) | artifacts::Failure::System(m) | artifacts::Failure::Missing(m) => {
+                    log.error(&m)
+                }
+                artifacts::Failure::Stopped(_) => log.error("Uploading the artifacts was canceled"),
+            }
         }
     }
     Ok(result)
@@ -576,16 +659,23 @@ struct Cleanup<'a> {
     network: Option<String>,
     volumes: Vec<String>,
     tmp: PathBuf,
+    private: PathBuf,
+    /// The project directory, once known, and the artifact files to remove from it.
+    project: Option<PathBuf>,
+    leftovers: Vec<PathBuf>,
 }
 
 impl<'a> Cleanup<'a> {
-    fn new(docker: &'a Docker, job_id: i64, tmp: &Path) -> Self {
+    fn new(docker: &'a Docker, job_id: i64, tmp: &Path, private: &Path) -> Self {
         Self {
             docker,
             label: format!("rust-afariano.job={job_id}"),
             network: None,
             volumes: Vec::new(),
             tmp: tmp.to_path_buf(),
+            private: private.to_path_buf(),
+            project: None,
+            leftovers: Vec::new(),
         }
     }
 
@@ -599,7 +689,12 @@ impl<'a> Cleanup<'a> {
                 self.docker.remove_volume(&v).await;
             }
         }
+        // After the containers are gone: nothing changes the directory meanwhile.
+        if let Some(project) = &self.project {
+            artifacts::remove_leftovers(project, &std::mem::take(&mut self.leftovers));
+        }
         let _ = std::fs::remove_dir_all(&self.tmp);
+        let _ = std::fs::remove_dir_all(&self.private);
     }
 }
 
