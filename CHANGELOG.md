@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.10.0] - 2026-12-05
 
 ### Added
 
@@ -400,6 +400,7 @@ First public release.
 - Container image, `docker-compose.yml`, and prebuilt runner binaries.
 
 [Unreleased]: https://github.com/frank10gm/rust-afariano/compare/v0.9.0...HEAD
+[0.10.0]: https://github.com/frank10gm/rust-afariano/releases/tag/v0.10.0
 [0.9.0]: https://github.com/frank10gm/rust-afariano/releases/tag/v0.9.0
 [0.8.0]: https://github.com/frank10gm/rust-afariano/releases/tag/v0.8.0
 [0.7.0]: https://github.com/frank10gm/rust-afariano/releases/tag/v0.7.0
