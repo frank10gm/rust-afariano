@@ -98,6 +98,21 @@
     reloadTimer = null;
   }, true);
 
+  // Run pipeline: a variable named like a credential (…_TOKEN, …_PASSWORD,
+  // …_SECRET, …_KEY) gets Secret ticked as its name is typed, until the box is
+  // clicked by hand. The server ticks it for the .gitlab-ci.yml variables.
+  var secretName = /_(TOKEN|PASSWORD|SECRET|KEY)$/i;
+  document.addEventListener("input", function (e) {
+    if (e.target.name !== "var_key") return;
+    var row = e.target.closest(".var-row");
+    var box = row && row.querySelector("[data-secret-by-name]");
+    if (!box || box.hasAttribute("data-touched")) return;
+    box.checked = secretName.test(e.target.value.trim());
+  });
+  document.addEventListener("change", function (e) {
+    if (e.target.matches && e.target.matches("[data-secret-by-name]")) e.target.setAttribute("data-touched", "");
+  });
+
   // Confirm destructive forms.
   document.addEventListener("submit", function (e) {
     var msg = e.target.getAttribute("data-confirm");

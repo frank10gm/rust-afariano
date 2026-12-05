@@ -36,7 +36,9 @@ whole service had to fit in 200 MB. It now runs there, next to other apps.
 - **Runners anywhere.** Linux or macOS, `docker` or `shell` executor. Runners only make
   outgoing HTTPS requests, so a Mac mini behind a home router works fine.
 - **Proper secrets.** CI/CD variables can be file, protected, masked and
-  environment-scoped, like GitLab's, and are encrypted at rest (AES-256-GCM).
+  environment-scoped, like GitLab's, and are encrypted at rest (AES-256-GCM). So is a
+  token someone types when starting a pipeline (a *Secret* run variable), which is
+  also removed as soon as the pipeline is done with it.
 - **Approvals that name people.** Protected environments: only the accounts you list
   can run or retry a deployment to `production` (being an administrator is not enough),
   and the job knows who ran it (`GITLAB_USER_*`), like GitLab's protected environments
@@ -160,7 +162,7 @@ silently doing something else.
 | `default`, `image` (with `entrypoint`), `services` (alias, command, variables) | `pages`, `release`, `secrets` |
 | `before_script`, `script`, `after_script` | `when: delayed` |
 | `variables` (global, job, project, per run) with `$VAR` expansion | Scheduled pipelines |
-| `variables` with `description` / `options`: prefilled on *Run pipeline* | |
+| `variables` with `description` / `options`: prefilled on *Run pipeline*, with a *Secret* box | |
 | `when: on_success / on_failure / always / manual / never` | |
 | `allow_failure`, `timeout`, `tags` | `retry` and `interruptible` are accepted but have no effect yet |
 | `environment` (name, url), `resource_group`, GitLab's *Prevent outdated deployment jobs* | |
@@ -172,6 +174,28 @@ silently doing something else.
 
 Rule expressions support `==`, `!=`, `=~`, `!~`, `&&`, `||`, `!`, parentheses,
 `null` and `/regex/i`.
+
+Run variables (given in *Run pipeline*, through the API, or by a job with its
+`CI_JOB_TOKEN`) differ from GitLab's:
+
+- **Predefined variables cannot be overridden.** A run variable named `CI`, `CI_…` or
+  `GITLAB_…` is refused (`400`, or an error in the form). GitLab lets whoever may run a
+  pipeline override them unless *restrict pipeline variables* is set (which refuses
+  every run variable); here these names are always refused, and only these. So whoever
+  starts a pipeline cannot change the `GITLAB_USER_*` a job someone else plays will see.
+  Project CI/CD variables (maintainers only) and `.gitlab-ci.yml` variables can still
+  set them, as in GitLab. `.gitlab-ci.yml` variables with such names are not offered
+  on *Run pipeline*.
+- **Secret values are short-lived.** A value marked *Secret* (a single line of 8
+  characters or more) is stored encrypted, masked in job logs, never shown again, and
+  removed once every job of the pipeline is finished, or
+  `RUST_AFARIANO_SECRET_RUN_VARIABLES_TTL_HOURS` (default 24) after it started. A
+  pipeline waiting on a manual job keeps it until then. Afterwards its jobs cannot be
+  played or retried: run a new pipeline. GitLab keeps run variables with the pipeline.
+- ***Secret* is ticked by name.** *Run pipeline* has a *Secret* box for every
+  variable, the `.gitlab-ci.yml` ones included (no new YAML keyword), ticked for names
+  ending in `_TOKEN`, `_PASSWORD`, `_SECRET` or `_KEY` (except a choice among
+  `options`, whose values are in the repository).
 
 Artifacts work as in GitLab, with a few differences listed in
 [docs/DESIGN.md](docs/DESIGN.md#artifacts): archives are gzip-compressed tar files
@@ -210,7 +234,7 @@ All settings are environment variables (or the same-named flags, see
 | `RUST_AFARIANO_OIDC_CLIENT_SECRET` | | Empty for a public client |
 | `RUST_AFARIANO_OIDC_NAME` | `single sign-on` | Label of the sign-in button |
 | `RUST_AFARIANO_ALLOWED_EMAILS` | | Emails or `*@domain` that get an account on first SSO sign-in |
-| `RUST_AFARIANO_SECRET_KEY` | generated | 32 bytes, base64. Encrypts CI/CD variables. If unset, a key is created in the data directory: back it up together with the database |
+| `RUST_AFARIANO_SECRET_KEY` | generated | 32 bytes, base64. Encrypts CI/CD variables and secret run variables. If unset, a key is created in the data directory: back it up together with the database |
 | `RUST_AFARIANO_DATA_DIR` | `./data` | Repositories, job logs, job artifacts, SSH host key |
 | `RUST_AFARIANO_HTTP_ADDR` | `127.0.0.1:8080` | `0.0.0.0:8080` in the container image |
 | `RUST_AFARIANO_SSH_ADDR` | `0.0.0.0:2222` | Empty disables SSH |
@@ -219,6 +243,7 @@ All settings are environment variables (or the same-named flags, see
 | `RUST_AFARIANO_MIRROR_INTERVAL` | `300` | Seconds between two checks of a pull mirror's upstream; `0` turns polling off (webhooks and *Run pipeline* still fetch) |
 | `RUST_AFARIANO_SESSION_TTL_HOURS` | `720` | |
 | `RUST_AFARIANO_ARTIFACTS_MAX_SIZE_MB` | `100` | Largest artifacts archive (compressed) one job may upload; a larger one fails the job |
+| `RUST_AFARIANO_SECRET_RUN_VARIABLES_TTL_HOURS` | `24` | Secret run variables are removed from a pipeline that is still unfinished (waiting on a manual job) this many hours after it started; 1 to 8760. A finished pipeline loses them at once |
 | `RUST_AFARIANO_LOG` | `info` | Log filter, e.g. `debug,sqlx=warn` |
 
 ## API
@@ -229,10 +254,11 @@ variables, pipelines and jobs (logs, artifacts, play, retry, cancel) and, for ad
 users, service-account tokens and runners. Reference: [docs/API.md](docs/API.md).
 
 ```sh
-# Start a pipeline, with variables
+# Start a pipeline, with variables (a secret one is stored encrypted, then removed)
 curl -X POST https://git.example.com/api/v1/repos/acme/website/pipelines \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-  -d '{"ref": "main", "variables": [{"key": "DEPLOY", "value": "1"}]}'
+  -d '{"ref": "main", "variables": [{"key": "DEPLOY", "value": "1"},
+       {"key": "ADMIN_TOKEN", "value": "…", "secret": true}]}'
 
 # Its status and jobs
 curl -H "Authorization: Bearer $TOKEN" https://git.example.com/api/v1/repos/acme/website/pipelines/12

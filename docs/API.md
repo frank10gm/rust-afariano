@@ -135,29 +135,42 @@ curl "${auth[@]}" -X PUT "$API/repos/acme/site/protected_environments/review%2F*
 
 | Call | Role | Body / answer |
 |---|---|---|
-| `POST /repos/{ns}/{name}/pipelines` | write | `{"ref", "variables"?: [{"key", "value", "secret"?}]}` → `201 {"iid", "web_url"}`; `"secret": true` (a single line of 8 characters or more) hides the value in the web pipeline list and masks it in job logs |
+| `POST /repos/{ns}/{name}/pipelines` | write | `{"ref", "variables"?: [{"key", "value", "secret"?}]}` → `201 {"iid", "web_url"}`; `400` for a key named like a predefined variable (`CI`, `CI_…`, `GITLAB_…`). `"secret": true` (a single line of 8 characters or more; spaces around it are removed) stores the value encrypted, masks it in job logs, never returns or shows it, and removes it once every job of the pipeline is finished or `RUST_AFARIANO_SECRET_RUN_VARIABLES_TTL_HOURS` after it started (see below) |
 | `GET /repos/{ns}/{name}/pipelines/{iid}` | read | pipeline |
-| `POST /repos/{ns}/{name}/pipelines/{iid}/retry` | write | retries failed and canceled jobs → pipeline; `403` if one deploys to a protected environment the caller may not deploy to |
+| `POST /repos/{ns}/{name}/pipelines/{iid}/retry` | write | retries failed and canceled jobs → pipeline; `403` if one deploys to a protected environment the caller may not deploy to; `409` once its secret run variables were removed |
 | `POST /repos/{ns}/{name}/pipelines/{iid}/cancel` | write | → pipeline |
 | `GET /repos/{ns}/{name}/jobs/{id}/log` | read | plain text, colours removed; header `X-Job-Status` |
-| `POST /repos/{ns}/{name}/jobs/{id}/play` | write | starts a manual job → job; protected environment: deployers only (`403`) |
-| `POST /repos/{ns}/{name}/jobs/{id}/retry` | write | → the new job; protected environment: deployers only (`403`) |
+| `POST /repos/{ns}/{name}/jobs/{id}/play` | write | starts a manual job → job; protected environment: deployers only (`403`); `409` once the pipeline's secret run variables were removed |
+| `POST /repos/{ns}/{name}/jobs/{id}/retry` | write | → the new job; protected environment: deployers only (`403`); `409` once the pipeline's secret run variables were removed |
 | `POST /repos/{ns}/{name}/jobs/{id}/cancel` | write | → job |
 | `GET /repos/{ns}/{name}/jobs/{id}/artifacts` | read, and what the job's `artifacts:access` asks | the archive (`application/gzip`, a `.tar.gz` attachment); `403` when `access` keeps the caller out (`none`: everyone, administrators included), `404` when the job kept none, `410` once expired or deleted |
 | `DELETE /repos/{ns}/{name}/jobs/{id}/artifacts` | maintain | `204`; `404` when there are none (left). Jobs that need them fail from then on |
 
 A pipeline is `{"iid", "status", "ref", "sha", "source", "error", "web_url",
-"started_by_job", "started_pipelines", "jobs": [{"id", "name", "stage", "status", "when",
+"started_by_job", "started_pipelines", "variables": [{"key", "secret", "purged"}], "jobs": [{"id", "name", "stage", "status", "when",
 "environment", "failure_reason", "artifacts", "web_url"}]}`; a job answer is `{"id", "name", "status", "web_url"}`.
+`variables` are the run variables it was started with: keys and flags, never values;
+`purged` is `true` for a secret one whose value was removed.
 A job's `artifacts` is `null` or `{"size", "created_at", "expire_at", "access", "status"}`,
 `expire_at` `null` for `expire_in: never`, `access` one of `all`, `developer`,
 `maintainer`, `none`, `status` one of `available`, `expired`, `deleted`.
 `started_by_job` is `{"id", "name", "pipeline_iid"}` for a pipeline a job started with
 its job token, else `null`; `started_pipelines` lists the `iid`s its own jobs started.
 A job's `failure_reason` is `null` or, among others, `outdated_deployment`,
-`protected_environment` or `missing_dependency_failure`: the job did not run (*Prevent
-outdated deployment jobs*, *Protected environments* above, or the artifacts of a job it
-depends on expired or were deleted; its log names that job).
+`protected_environment`, `missing_dependency_failure` or `secret_variables_purged`: the
+job did not run (*Prevent outdated deployment jobs*, *Protected environments* above, the
+artifacts of a job it depends on expired or were deleted, its log names that job; or its
+pipeline's secret run variables had been removed, see below).
+
+**Secret run variables** live only as long as the pipeline needs them. They are stored
+encrypted and removed as soon as every job of the pipeline is finished (`success`,
+`failed`, `canceled` or `skipped`, retried runs aside), or, for a pipeline still waiting
+(on a manual job, say), `RUST_AFARIANO_SECRET_RUN_VARIABLES_TTL_HOURS` (default 24) after
+it started. A pipeline that only has a manual job that may fail left reads `success`
+but keeps them, since that job can still be played. Afterwards `play` and `retry` (of a
+job or of the pipeline) answer `409` with the names of the removed variables, and a job
+already queued fails with `secret_variables_purged` when a runner would take it: nothing
+runs with an empty value in place of a removed one. Run a new pipeline instead.
 
 **Artifacts** are for jobs first: a job downloads those of the jobs it depends on with
 its own token through the runner API below, people only as `artifacts:access` allows.

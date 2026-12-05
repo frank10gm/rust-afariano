@@ -9,7 +9,7 @@
       <td>
         <div class="two-line">
           {% if p.vars_mode %}
-          <span class="vars">{% for v in p.vars %}<span class="var"><b>{{ v.key }}</b>={% if v.hidden %}<span class="vv" title="Hidden value">••••••</span>{% else %}<span class="vv" title="{{ v.value }}">{{ v.value }}</span>{% endif %}</span>{% endfor %}</span>
+          <span class="vars">{% for v in p.vars %}<span class="var"><b>{{ v.key }}</b>={% if v.purged %}<span class="vv" title="Secret value, removed when the pipeline finished">purged</span>{% else if v.hidden %}<span class="vv" title="Hidden value">••••••</span>{% else %}<span class="vv" title="{{ v.value }}">{{ v.value }}</span>{% endif %}</span>{% endfor %}</span>
           {% else %}
           <a class="cell-title truncate" href="{{ p.url }}">{% if p.title.is_empty() %}Pipeline #{{ p.iid }}{% else %}{{ p.title }}{% endif %}</a>
           {% endif %}

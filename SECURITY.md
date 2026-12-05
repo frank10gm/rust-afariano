@@ -100,11 +100,56 @@ Know these before you deploy:
     after a job (an earlier runner crash) could change files of the next job of the same
     project. Leftovers of extraction are removed after each job, and `.git` is never
     written by artifacts.
-- **Run variables** (given when a pipeline is started, in *Run pipeline* or the
-  API) are stored in plain text with the pipeline. The pipeline page shows only
-  their keys. With *Show variables in the pipeline list* on, the list shows their
-  values to everyone who can read the repository, except values marked *secret*,
-  which are also masked in job logs. Pass credentials as CI/CD variables instead.
+- **Run variables** (given when a pipeline is started, in *Run pipeline*, the API,
+  or by a job with its `CI_JOB_TOKEN`) cannot be named like predefined variables
+  (`CI`, `CI_*`, `GITLAB_*`; refused with `400` or a form error): whoever starts a
+  pipeline cannot change who its jobs say ran them (`GITLAB_USER_*`) or what they run
+  on. Values marked *secret* (a credential typed when starting a pipeline) are stored
+  encrypted with the key of the CI/CD variables, decrypted only when a runner takes a
+  job, masked in job logs, and never shown in pages or API answers (not even back in
+  *Run pipeline* after a mistake). They are removed from the database as soon as every
+  job of the pipeline is finished, or `RUST_AFARIANO_SECRET_RUN_VARIABLES_TTL_HOURS`
+  (default 24) after it started, whichever comes first; the key stays, marked
+  *purged*. Afterwards its jobs cannot be played or retried (`409`), and a job still
+  queued fails (`secret_variables_purged`) rather than run with an empty value. Other
+  run variables are stored in plain text: the pipeline page shows only their keys, and
+  with *Show variables in the pipeline list* on, the list shows their values to
+  everyone who can read the repository. Know the limits:
+  - Removal is a Postgres `UPDATE`: the old row versions stay in the table's files until
+    `VACUUM` reuses them, and in WAL archives, point-in-time backups and replicas. A
+    database backup taken while a pipeline held a secret holds it encrypted, and anyone
+    with that backup and the key (the data directory's `secret.key`, or
+    `RUST_AFARIANO_SECRET_KEY`) can read it: keep the key out of the database backups,
+    and give the credential a short lifetime, as you would anyway.
+  - Revoke such a credential in a job that runs before the TTL ends: past the TTL, a
+    `when: always` job meant to revoke it fails like every other job of the pipeline
+    (`secret_variables_purged`), since it no longer has the value.
+  - A pipeline waiting on a manual job keeps its secrets until that job is played and
+    done, or the TTL ends: a manual job that may fail (GitLab's default) leaves the
+    pipeline *passed* while it can still be played.
+  - Only predefined names are refused: a run variable can still set `PATH`, `BASH_ENV`,
+    `LD_PRELOAD`, `GIT_STRATEGY` and the like for every job of the pipeline, including
+    a manual deployment someone else plays later, who sees only the key of a secret
+    one. For deployments that need an approval, protect the environment and keep the
+    deployment's inputs in CI/CD variables scoped to it.
+  - Masking hides exact values only, as for masked CI/CD variables: a job can always
+    print a secret transformed, and anyone who can push can change what jobs do with
+    it. Spaces around a secret value are removed when it is given; a value with tabs, or
+    several spaces in a row, printed unquoted (`echo $X`) comes out changed and unmasked.
+  - A `.gitlab-ci.yml` error that would quote a secret value (a rule matching against
+    it) shows `[MASKED]` instead, as it does for masked CI/CD variables.
+  - Project CI/CD variables (set by maintainers) and `.gitlab-ci.yml` variables
+    (anyone who can push) can still use predefined names, as in GitLab: who can change
+    those can change what jobs run anyway.
+  - Secret values that earlier versions stored in plain text are encrypted at the first
+    start of this version, and removed at once from finished pipelines; older backups
+    and the old row versions (see above: `VACUUM FULL pipelines` once after upgrading)
+    still hold them in plain text. Run variables with predefined names that earlier
+    versions accepted are ignored when their jobs run (with a note in the job log).
+  - *Run pipeline* shows a secret value as it is typed (a plain text field).
+  - A purge decided by the background task can follow, by a few milliseconds, a retry or
+    play it did not see; the retried job then fails at hand-out
+    (`secret_variables_purged`) rather than run.
 - **Tokens** (personal access tokens, runner tokens, job tokens) are stored as
   SHA-256 hashes. Job tokens are valid only while their job runs, and only for
   their own repository: cloning it, reading its pipelines, and starting a

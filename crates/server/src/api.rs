@@ -585,6 +585,12 @@ async fn pipeline_json(state: &AppState, repo: &Repo, p: &Pipeline) -> AppResult
         "web_url": format!("{base}/-/pipelines/{}", p.iid),
         "started_by_job": parent.map(|(id, name, iid)| json!({ "id": id, "name": name, "pipeline_iid": iid })),
         "started_pipelines": started,
+        // Run variables: keys and flags, never values (as on the pipeline page).
+        "variables": p.variables.0.iter().map(|v| json!({
+            "key": v.key,
+            "secret": v.is_secret(),
+            "purged": v.purged,
+        })).collect::<Vec<_>>(),
         "jobs": jobs.iter().map(|j| json!({
             "id": j.id,
             "name": j.name,
@@ -636,7 +642,9 @@ pub async fn pipeline_action(
         "retry" => {
             let jobs = pipelines::retryable_jobs(&state, p.id).await?;
             protected::require_pipeline_retry(&state, repo.id, &jobs, &user).await?;
-            pipelines::retry_pipeline(&state, p.id, &user).await.map_err(|e| bad(e.to_string()))?
+            pipelines::retry_pipeline(&state, p.id, &user)
+                .await
+                .map_err(|e| crate::run_vars::answer(e, |e| bad(e.to_string())))?
         }
         _ => return Err(AppError::NotFound),
     }
@@ -725,7 +733,9 @@ pub async fn job_action(
             if job.status != "manual" {
                 return Err(bad(format!("job {} is {}, not manual", job.id, job.status)));
             }
-            pipelines::play_job(&state, &job, &user).await?;
+            pipelines::play_job(&state, &job, &user)
+                .await
+                .map_err(|e| crate::run_vars::answer(e, AppError::Internal))?;
             job.id
         }
         "cancel" => {
@@ -735,7 +745,9 @@ pub async fn job_action(
             pipelines::cancel_job(&state, &job).await?;
             job.id
         }
-        "retry" => pipelines::retry_job(&state, &job, &user).await.map_err(|e| bad(e.to_string()))?,
+        "retry" => pipelines::retry_job(&state, &job, &user)
+            .await
+            .map_err(|e| crate::run_vars::answer(e, |e| bad(e.to_string())))?,
         _ => return Err(AppError::NotFound),
     };
     tracing::info!(repo = %repo.path(), job = job.id, action = %action, by = %user.email, "job action");

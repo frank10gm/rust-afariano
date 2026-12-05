@@ -68,16 +68,70 @@ impl Repo {
     }
 }
 
-/// A variable given when starting a pipeline by hand or through the API.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PipelineVar {
+/// A run variable as *Run pipeline* or an API call gives it, before `clean_vars` checks it.
+/// Only these three fields are read from a request: how a value is stored is never up to
+/// the caller.
+#[derive(Clone, Default, Deserialize)]
+pub struct RunVarInput {
     pub key: String,
     pub value: String,
-    /// `Some(true)`: hidden in the pipeline list and masked in job logs. `None` in API
-    /// calls without it (`clean_vars` makes it `Some(false)`) and in pipelines stored before
-    /// the flag existed, whose values the list never shows.
+    /// `None` in API calls without it: not secret.
+    #[serde(default)]
+    pub secret: Option<bool>,
+}
+
+impl RunVarInput {
+    pub fn is_secret(&self) -> bool {
+        self.secret == Some(true)
+    }
+}
+
+/// Never a secret value, should one be logged with `{:?}` some day.
+impl std::fmt::Debug for RunVarInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let value = if self.is_secret() { "[MASKED]" } else { self.value.as_str() };
+        f.debug_struct("RunVarInput")
+            .field("key", &self.key)
+            .field("value", &value)
+            .field("secret", &self.secret)
+            .finish()
+    }
+}
+
+/// A variable given when starting a pipeline by hand or through the API, as
+/// `pipelines.variables` stores it (see `run_vars.rs`).
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct PipelineVar {
+    pub key: String,
+    /// The value, for a variable that is not secret. Empty for a secret one stored by this
+    /// version: its value is in `enc`, or gone (`purged`).
+    #[serde(default)]
+    pub value: String,
+    /// `Some(true)`: encrypted, hidden in the pipeline list, masked in job logs, removed
+    /// when the pipeline is finished. `Some(false)` for one `clean_vars` checked, `None`
+    /// in pipelines stored before the flag existed, whose values the list never shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret: Option<bool>,
+    /// A secret value encrypted with the CI/CD variable key (`Cipher::encrypt`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enc: Option<String>,
+    /// The secret value was removed: the pipeline finished, or outlived the TTL.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub purged: bool,
+}
+
+/// Never a secret value or its ciphertext, should one be logged with `{:?}` some day.
+impl std::fmt::Debug for PipelineVar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let value = if self.is_secret() { "[MASKED]" } else { self.value.as_str() };
+        f.debug_struct("PipelineVar")
+            .field("key", &self.key)
+            .field("value", &value)
+            .field("secret", &self.secret)
+            .field("enc", &self.enc.as_ref().map(|_| "[MASKED]"))
+            .field("purged", &self.purged)
+            .finish()
+    }
 }
 
 impl PipelineVar {
@@ -114,6 +168,13 @@ pub struct Pipeline {
     pub finished_at: Option<DateTime<Utc>>,
     /// The job that started this pipeline with its `CI_JOB_TOKEN`.
     pub parent_job_id: Option<i64>,
+}
+
+impl Pipeline {
+    /// Keys of the secret run variables whose values were removed.
+    pub fn purged_keys(&self) -> Vec<&str> {
+        self.variables.0.iter().filter(|v| v.purged).map(|v| v.key.as_str()).collect()
+    }
 }
 
 pub const PIPELINE_COLS: &str = "id, repo_id, iid, ref_name, ref_is_tag, sha, before_sha, source, status, variables, stages, \

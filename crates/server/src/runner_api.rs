@@ -15,7 +15,7 @@ use crate::app::Shared;
 use crate::auth::{self, ApiCaller, bearer};
 use crate::error::{AppError, AppResult, bad};
 use crate::logs::Append;
-use crate::models::{PipelineVar, Runner, User};
+use crate::models::{RunVarInput, Runner, User};
 use crate::pipelines::{self, Created, NewPipeline};
 
 async fn runner_auth(state: &Shared, headers: &HeaderMap) -> AppResult<Runner> {
@@ -194,7 +194,7 @@ pub struct TriggerBody {
     #[serde(rename = "ref")]
     ref_name: String,
     #[serde(default)]
-    variables: Vec<PipelineVar>,
+    variables: Vec<RunVarInput>,
 }
 
 /// `POST /api/v1/repos/{ns}/{name}/pipelines` with `Authorization: Bearer rfp_…`

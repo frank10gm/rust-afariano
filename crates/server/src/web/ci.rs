@@ -22,10 +22,11 @@ use crate::auth::CurrentUser;
 use crate::error::{AppError, AppResult, bad};
 use crate::logs::LogEvent;
 use crate::models::{
-    JOB_COLS, Job, PIPELINE_COLS, Pipeline, PipelineVar, RUNNER_COLS, Repo, Runner, User, is_terminal,
+    JOB_COLS, Job, PIPELINE_COLS, Pipeline, RUNNER_COLS, Repo, RunVarInput, Runner, User, is_terminal,
 };
 use crate::pipelines::{self, CI_FILE, Created, NewPipeline};
 use crate::protected::{self, Actor};
+use crate::run_vars;
 use crate::util::ago;
 
 #[derive(Template)]
@@ -97,10 +98,31 @@ struct NewPipelinePage {
     error: String,
     notice: String,
     /// Variables of the selected ref's `.gitlab-ci.yml` that have a `description`.
-    form_vars: Vec<FormVariable>,
+    form_vars: Vec<FormRow>,
     /// Why `form_vars` could not be read, if it could not.
     form_vars_error: String,
-    vars: Vec<PipelineVar>,
+    /// Variables the `.gitlab-ci.yml` offers that are named like predefined ones: not in the
+    /// form, since a run cannot set them.
+    reserved_vars: Vec<String>,
+    vars: Vec<RunVarInput>,
+}
+
+/// A variable of `.gitlab-ci.yml` offered on *Run pipeline*, and whether it is secret.
+struct FormRow {
+    key: String,
+    value: String,
+    description: String,
+    options: Vec<String>,
+    secret: bool,
+}
+
+impl FormRow {
+    /// *Secret* is ticked for names ending in `_TOKEN`, `_PASSWORD`, `_SECRET` or `_KEY`,
+    /// except for a choice among `options` (values written in the repository).
+    fn new(f: FormVariable) -> Self {
+        let secret = f.options.is_empty() && crate::run_vars::secret_by_name(&f.key);
+        Self { key: f.key, value: f.value, description: f.description, options: f.options, secret }
+    }
 }
 
 #[derive(Deserialize)]
@@ -174,16 +196,29 @@ async fn load_form_vars(state: &Shared, repo: &Repo, selected: &str) -> (Vec<For
     }
 }
 
-/// Puts submitted values back into the form variables; the rest stay free rows.
-fn merge_form_vars(form_vars: &mut [FormVariable], vars: Vec<PipelineVar>) -> Vec<PipelineVar> {
+/// Puts submitted values back into the form variables; the rest stay free rows. A secret
+/// value is never sent back: the row shows its `.gitlab-ci.yml` default (or nothing) again.
+/// Whether any secret value was left out.
+fn merge_form_vars(form_vars: &mut [FormRow], vars: Vec<RunVarInput>) -> (Vec<RunVarInput>, bool) {
     let mut extra = Vec::new();
-    for v in vars {
+    let mut cleared = false;
+    for mut v in vars {
+        let secret = v.is_secret();
+        if secret && !v.value.is_empty() {
+            cleared = true;
+            v.value.clear();
+        }
         match form_vars.iter_mut().find(|f| f.key == v.key) {
-            Some(f) => f.value = v.value,
+            Some(f) => {
+                f.secret = secret;
+                if !secret {
+                    f.value = v.value;
+                }
+            }
             None => extra.push(v),
         }
     }
-    extra
+    (extra, cleared)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -195,15 +230,24 @@ async fn new_pipeline_page(
     selected: String,
     error: String,
     notice: String,
-    vars: Vec<PipelineVar>,
+    vars: Vec<RunVarInput>,
 ) -> AppResult<Response> {
     let refs = state.git(repo.id).refs().await?;
-    let (mut form_vars, form_vars_error) = load_form_vars(state, repo, &selected).await;
-    let mut vars = merge_form_vars(&mut form_vars, vars);
+    let (declared, form_vars_error) = load_form_vars(state, repo, &selected).await;
+    let (reserved, declared): (Vec<FormVariable>, Vec<FormVariable>) =
+        declared.into_iter().partition(|f| crate::run_vars::reserved(&f.key));
+    let mut form_vars: Vec<FormRow> = declared.into_iter().map(FormRow::new).collect();
+    let (mut vars, cleared) = merge_form_vars(&mut form_vars, vars);
+    let (mut error, mut notice) = (error, notice);
+    if cleared {
+        let again = "Secret values are not shown again: type them again.";
+        let msg = if error.is_empty() { &mut notice } else { &mut error };
+        *msg = format!("{msg} {again}").trim_start().to_string();
+    }
     vars.retain(|v| !v.key.is_empty() || !v.value.is_empty());
     let free_rows = if form_vars.is_empty() { 3 } else { vars.len() + 1 };
     while vars.len() < free_rows {
-        vars.push(PipelineVar { key: String::new(), value: String::new(), secret: None });
+        vars.push(RunVarInput::default());
     }
     render(NewPipelinePage {
         user,
@@ -215,6 +259,7 @@ async fn new_pipeline_page(
         notice,
         form_vars,
         form_vars_error,
+        reserved_vars: reserved.into_iter().map(|f| f.key).collect(),
         vars,
     })
 }
@@ -245,11 +290,11 @@ pub async fn run_pipeline(
             _ => {}
         }
     }
-    let vars: Vec<PipelineVar> = keys
+    let vars: Vec<RunVarInput> = keys
         .into_iter()
         .zip(values)
         .enumerate()
-        .map(|(i, (key, value))| PipelineVar { key, value, secret: Some(secrets.contains(&i)) })
+        .map(|(i, (key, value))| RunVarInput { key, value, secret: Some(secrets.contains(&i)) })
         .collect();
     if ref_input_name(&target).is_empty() {
         let msg = "Enter a branch or tag.".to_string();
@@ -282,7 +327,7 @@ pub async fn run_pipeline(
     // running with the other ref's defaults. Values typed in the free rows stay.
     if let Some(from) = vars_from.as_deref().map(ref_input_name).filter(|f| *f != ref_name) {
         let (old, _) = load_form_vars(&state, &repo, from).await;
-        let extra: Vec<PipelineVar> = vars.into_iter().filter(|v| !old.iter().any(|f| f.key == v.key)).collect();
+        let extra: Vec<RunVarInput> = vars.into_iter().filter(|v| !old.iter().any(|f| f.key == v.key)).collect();
         let notice = format!("The variables below now come from `{ref_name}`. Check them, then run the pipeline.");
         return new_pipeline_page(&state, user, &repo, role, target, String::new(), notice, extra).await;
     }
@@ -320,7 +365,8 @@ struct PipelinePage {
     p: PipelineRow,
     error: String,
     stages: Vec<StageCol>,
-    variables: Vec<String>,
+    /// Run variables: keys, and which are secret or removed (never values).
+    variables: Vec<super::RowVar>,
     commit_url: String,
     created_at: String,
     can_cancel: bool,
@@ -328,6 +374,13 @@ struct PipelinePage {
     /// Why the viewer may not retry the failed jobs (one deploys to a protected environment).
     retry_locked: String,
     live: LiveUrl,
+}
+
+/// Why the jobs of `p` can no longer be played or retried (its secret run variables were
+/// removed); empty if they can.
+fn purged_lock(state: &Shared, p: &Pipeline) -> String {
+    let keys = p.purged_keys();
+    if keys.is_empty() { String::new() } else { run_vars::purged_note(&keys, state.cfg.secret_run_variables_ttl_hours) }
 }
 
 async fn load_pipeline(state: &Shared, repo: &Repo, iid: i32) -> AppResult<Pipeline> {
@@ -358,12 +411,13 @@ pub async fn pipeline(
     let mut row = PipelineRow::new(&p, &rp, p.created_by.and_then(|id| names.get(&id)).map(String::as_str));
     super::attach_links(&state, std::slice::from_mut(&mut row)).await?;
     let rules = protected::Rules::load(&state.db, repo.id).await?;
+    let purged = purged_lock(&state, &p);
     let mut stages: Vec<StageCol> = Vec::new();
     for (idx, stage) in p.stages.iter().enumerate() {
         let col: Vec<JobRow> = jobs
             .iter()
             .filter(|j| j.stage_idx as usize == idx)
-            .map(|j| JobRow::new(j, &rp).for_user(&rules, &user))
+            .map(|j| JobRow::new(j, &rp).for_user(&rules, &user).locked_by(&purged))
             .collect();
         if !col.is_empty() {
             stages.push(StageCol { name: stage.clone(), jobs: col });
@@ -380,12 +434,12 @@ pub async fn pipeline(
                 format!("{} deploys to the protected environment {env}: only its deployers can retry it.", j.name)
             })
         })
-        .unwrap_or_default();
+        .unwrap_or(purged);
     render(PipelinePage {
         user,
         nav: RepoNav::new(&repo, role, "pipelines"),
         error: p.error.clone().unwrap_or_default(),
-        variables: p.variables.0.iter().map(|v| v.key.clone()).collect(),
+        variables: p.variables.0.iter().map(super::RowVar::new).collect(),
         commit_url: format!("/{rp}/-/commit/{}", p.sha),
         created_at: p.created_at.format("%Y-%m-%d %H:%M UTC").to_string(),
         p: row,
@@ -409,7 +463,7 @@ pub async fn pipeline_action(
         "retry" => {
             let jobs = pipelines::retryable_jobs(&state, p.id).await?;
             protected::require_pipeline_retry(&state, repo.id, &jobs, &user).await?;
-            pipelines::retry_pipeline(&state, p.id, &user).await?
+            pipelines::retry_pipeline(&state, p.id, &user).await.map_err(|e| run_vars::answer(e, AppError::Internal))?
         }
         _ => return Err(AppError::NotFound),
     }
@@ -532,7 +586,7 @@ pub async fn job(
         None => ("", String::new()),
     };
     let rules = protected::Rules::load(&state.db, repo.id).await?;
-    let row = JobRow::new(&job, &rp).for_user(&rules, &user);
+    let row = JobRow::new(&job, &rp).for_user(&rules, &user).locked_by(&purged_lock(&state, &p));
     let artifacts = crate::artifacts::get(&state.db, job.id)
         .await?
         .map(|a| ArtifactView::new(&a, role, &format!("/{rp}/-/jobs/{}", job.id)));
@@ -640,14 +694,16 @@ pub async fn job_action(
     }
     let target = match action.as_str() {
         "play" => {
-            pipelines::play_job(&state, &job, &user).await?;
+            pipelines::play_job(&state, &job, &user).await.map_err(|e| run_vars::answer(e, AppError::Internal))?;
             job.id
         }
         "cancel" => {
             pipelines::cancel_job(&state, &job).await?;
             job.id
         }
-        "retry" => pipelines::retry_job(&state, &job, &user).await.map_err(|e| bad(e.to_string()))?,
+        "retry" => {
+            pipelines::retry_job(&state, &job, &user).await.map_err(|e| run_vars::answer(e, |e| bad(e.to_string())))?
+        }
         _ => return Err(AppError::NotFound),
     };
     Ok(Redirect::to(&format!("/{}/-/jobs/{target}", repo.path())).into_response())
@@ -790,6 +846,7 @@ fn log_event(text: &str) -> Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::PipelineVar;
 
     #[test]
     fn utf8_carry() {
@@ -861,8 +918,19 @@ mod tests {
             source: "web".into(),
             status: "success".into(),
             variables: sqlx::types::Json(vec![
-                PipelineVar { key: "TARGET_ENV".into(), value: "staging".into(), secret: Some(false) },
-                PipelineVar { key: "DEPLOY_TOKEN".into(), value: "s3cr3t-value".into(), secret: Some(true) },
+                PipelineVar {
+                    key: "TARGET_ENV".into(),
+                    value: "staging".into(),
+                    secret: Some(false),
+                    ..Default::default()
+                },
+                PipelineVar {
+                    key: "DEPLOY_TOKEN".into(),
+                    value: "s3cr3t-value".into(),
+                    secret: Some(true),
+                    ..Default::default()
+                },
+                PipelineVar { key: "OLD_TOKEN".into(), secret: Some(true), purged: true, ..Default::default() },
             ]),
             stages: Vec::new(),
             yaml_vars: sqlx::types::Json(Vec::new()),
@@ -881,6 +949,7 @@ mod tests {
         let on = html(true);
         assert!(on.contains("TARGET_ENV") && on.contains("staging"));
         assert!(on.contains("DEPLOY_TOKEN") && !on.contains("s3cr3t-value"));
+        assert!(on.contains(r#"<b>OLD_TOKEN</b>=<span class="vv" title="Secret value, removed when the pipeline finished">purged</span>"#));
         assert!(on.contains("0123abcd"), "the commit hash stays");
         assert!(!on.contains("Fix the login form"));
         let off = html(false);

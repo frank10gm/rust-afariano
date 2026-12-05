@@ -89,6 +89,17 @@ pub struct Config {
     /// Largest artifacts archive (compressed) one job may upload, in MiB.
     #[arg(long, env = "RUST_AFARIANO_ARTIFACTS_MAX_SIZE_MB", default_value_t = 100)]
     pub artifacts_max_size_mb: u64,
+
+    /// Hours after which the values of secret run variables are removed from a pipeline
+    /// that is not finished yet (one waiting on a manual job); a finished pipeline loses
+    /// them at once. 1 to 8760.
+    #[arg(
+        long,
+        env = "RUST_AFARIANO_SECRET_RUN_VARIABLES_TTL_HOURS",
+        default_value_t = 24,
+        value_parser = clap::value_parser!(u32).range(1..=8760)
+    )]
+    pub secret_run_variables_ttl_hours: u32,
 }
 
 fn trim_url(u: &mut Option<String>) {
@@ -218,6 +229,21 @@ mod tests {
         assert!(c.secret_key.is_none() && c.oidc_issuer.is_none() && !c.oidc_enabled());
         assert!(c.allowed_emails.is_empty());
         assert_eq!(c.oidc_name, "single sign-on");
+    }
+
+    #[test]
+    fn secret_run_variables_ttl_is_bounded() {
+        let parse = |ttl: Option<&str>| {
+            let mut args = vec!["x", "--database-url", "postgres://x", "--public-url", "http://h"];
+            if let Some(ttl) = ttl {
+                args.extend(["--secret-run-variables-ttl-hours", ttl]);
+            }
+            Config::try_parse_from(args).map(|c| c.secret_run_variables_ttl_hours)
+        };
+        assert_eq!(parse(None).unwrap(), 24);
+        assert_eq!(parse(Some("1")).unwrap(), 1);
+        assert!(parse(Some("0")).is_err(), "0 would remove them before any job ran");
+        assert!(parse(Some("8761")).is_err());
     }
 
     #[test]

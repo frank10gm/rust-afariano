@@ -4,6 +4,61 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Secret run variables are encrypted at rest and short-lived. A value marked *Secret*
+  when starting a pipeline (a customer's admin token typed in *Run pipeline*, say) is
+  stored encrypted with the key of the CI/CD variables, decrypted only when a runner
+  takes a job, and removed from the database as soon as every job of the pipeline is
+  finished, or `RUST_AFARIANO_SECRET_RUN_VARIABLES_TTL_HOURS` (new, default 24) after the
+  pipeline started, for one left waiting on a manual job. The key stays, marked
+  *purged* in the pipeline list, on the pipeline page and in pipeline JSON. Afterwards
+  playing or retrying its jobs answers `409` naming the removed variables (the buttons
+  are disabled), and a job still queued fails with `secret_variables_purged` instead of
+  running with an empty value.
+- *Run pipeline* has a *Secret* box for the variables `.gitlab-ci.yml` offers too, ticked
+  for names ending in `_TOKEN`, `_PASSWORD`, `_SECRET` or `_KEY` (also for the free rows,
+  as the name is typed).
+- Pipeline JSON has `variables`: the run variables' keys, `secret` and `purged`, never
+  values.
+
+### Changed
+
+- A run variable named `CI`, `CI_…` or `GITLAB_…` is refused (`400` in the API, also with
+  a job token; an error in *Run pipeline*): whoever starts a pipeline could set
+  `GITLAB_USER_LOGIN` or `CI_COMMIT_REF_NAME` for its jobs. GitLab allows it unless
+  *restrict pipeline variables* is on (which refuses every run variable); here only
+  these names are refused, always. Pipelines started earlier with such a variable no
+  longer pass it to their jobs (a note in the job log says so). Scripts that read a
+  custom run variable with such a name need it renamed. `.gitlab-ci.yml` variables with
+  such names are no longer offered on *Run pipeline* (their YAML values still apply);
+  project CI/CD variables are unchanged.
+- *Run pipeline* no longer sends secret values back when it shows the form again after
+  a mistake: type them again.
+- Spaces around a secret run variable's value are removed, so that it is masked however
+  a job prints it.
+- A `.gitlab-ci.yml` error that quotes a secret run variable or a masked CI/CD variable
+  (an invalid pattern in a rule) shows `[MASKED]` in its place.
+
+### Upgrading
+
+Migration 9 adds the column `pipelines.holds_secrets`; nothing existing changes in the
+migration. At its first start the server encrypts the secret run variable values that
+earlier versions stored in plain text, then removes them from finished pipelines (and
+from those older than the TTL). Older database backups, WAL archives and the old row
+versions Postgres keeps until it vacuums still hold them in plain text: run
+`VACUUM FULL pipelines;` once after the upgrade (it locks the table for a moment) and
+drop old backups as their retention allows.
+To roll back to 0.9.0: first cancel the unfinished pipelines that hold secrets
+(`SELECT repo_id, iid FROM pipelines WHERE holds_secrets;`), since 0.9.0 would give their
+jobs an empty value; for the same reason do not retry jobs of pipelines started with
+secret variables under this version. Then:
+`ALTER TABLE pipelines DROP COLUMN holds_secrets;
+DELETE FROM _sqlx_migrations WHERE version = 9;` (the encrypted and purged entries stay
+in `pipelines.variables`; 0.9.0 ignores their `enc` and `purged` fields).
+
 ## [0.9.0] - 2026-12-04
 
 ### Added
@@ -344,6 +399,7 @@ First public release.
   clones of a 216 MB repository at once.
 - Container image, `docker-compose.yml`, and prebuilt runner binaries.
 
+[Unreleased]: https://github.com/frank10gm/rust-afariano/compare/v0.9.0...HEAD
 [0.9.0]: https://github.com/frank10gm/rust-afariano/releases/tag/v0.9.0
 [0.8.0]: https://github.com/frank10gm/rust-afariano/releases/tag/v0.8.0
 [0.7.0]: https://github.com/frank10gm/rust-afariano/releases/tag/v0.7.0

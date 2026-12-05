@@ -28,7 +28,8 @@ pub enum AppError {
     /// A body over a limit (`413`), e.g. artifacts beyond the configured size.
     #[error("{0}")]
     TooLarge(String),
-    /// The same thing is already under way (`409`), e.g. an upload of the same job.
+    /// The same thing is already under way (`409`), e.g. an upload of the same job, or the
+    /// state does not allow it (a pipeline whose secret run variables were removed).
     #[error("{0}")]
     Conflict(String),
     /// Too much going on right now; worth trying again later (`503`).
@@ -113,6 +114,7 @@ impl IntoResponse for AppError {
                 403 => "Not allowed",
                 401 => "Sign in needed",
                 410 => "No longer here",
+                409 => "Not possible",
                 400 => "Something is off",
                 _ => "Server error",
             },

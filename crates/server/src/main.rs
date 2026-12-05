@@ -25,6 +25,7 @@ mod ops;
 mod pipelines;
 mod protected;
 mod push;
+mod run_vars;
 mod runner_api;
 mod secrets;
 mod ssh;
@@ -76,6 +77,7 @@ async fn run(cfg: Config) -> anyhow::Result<()> {
     let ssh_enabled = !cfg.ssh_addr.trim().is_empty();
     let state = Arc::new(AppState::new(cfg, db)?);
     secrets::encrypt_legacy(&state.db, &state.cipher).await.context("encrypting CI/CD variables")?;
+    run_vars::encrypt_legacy(&state.db, &state.cipher).await.context("encrypting secret run variables")?;
     accounts::open_setup_if_empty(&state).await?;
 
     if ssh_enabled {

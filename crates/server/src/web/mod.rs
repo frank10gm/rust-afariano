@@ -20,7 +20,7 @@ use crate::access::{self, Role};
 use crate::app::Shared;
 use crate::auth;
 use crate::error::{AppError, AppResult, bad};
-use crate::models::{Job, Pipeline, PipelineVar, Repo, User};
+use crate::models::{Job, Pipeline, PipelineVar, Repo, RunVarInput, User};
 use crate::util::{ago, duration, short_sha};
 use crate::{api, git_http, runner_api};
 
@@ -347,12 +347,22 @@ pub struct RowVar {
     pub key: String,
     pub value: String,
     pub hidden: bool,
+    /// Marked secret when the pipeline was started.
+    pub secret: bool,
+    /// A secret whose value was removed (the pipeline finished, or outlived the TTL).
+    pub purged: bool,
 }
 
 impl RowVar {
-    fn new(v: &PipelineVar) -> Self {
+    pub fn new(v: &PipelineVar) -> Self {
         let hidden = !v.value_listed();
-        Self { key: v.key.clone(), value: if hidden { String::new() } else { v.value.clone() }, hidden }
+        Self {
+            key: v.key.clone(),
+            value: if hidden { String::new() } else { v.value.clone() },
+            hidden,
+            secret: v.is_secret(),
+            purged: v.purged,
+        }
     }
 }
 
@@ -551,6 +561,15 @@ impl JobRow {
         self
     }
 
+    /// Marks the job as one nobody may play or retry, for reason `why` (its pipeline's secret
+    /// run variables were removed), unless it is locked already or `why` is empty.
+    pub fn locked_by(mut self, why: &str) -> Self {
+        if self.locked.is_empty() {
+            self.locked = why.to_string();
+        }
+        self
+    }
+
     pub fn label(&self) -> &'static str {
         if self.vis == "warning" { "Failed (allowed)" } else { status_label(&self.status, false) }
     }
@@ -569,8 +588,9 @@ pub async fn user_names(
     Ok(rows.into_iter().map(|u| (u.id, u.display().to_string())).collect())
 }
 
-/// Validate and trim pipeline variables from a form or the API.
-pub fn clean_vars(vars: Vec<PipelineVar>) -> AppResult<Vec<PipelineVar>> {
+/// Validate and trim pipeline variables from a form, the API or a job token. The values
+/// are still in plain text: `pipelines::create` encrypts the secret ones.
+pub fn clean_vars(vars: Vec<RunVarInput>) -> AppResult<Vec<PipelineVar>> {
     let mut out = Vec::new();
     for v in vars {
         let key = v.key.trim().to_string();
@@ -580,12 +600,26 @@ pub fn clean_vars(vars: Vec<PipelineVar>) -> AppResult<Vec<PipelineVar>> {
         if !valid_var_key(&key) {
             return Err(bad(format!("invalid variable name `{key}` (letters, digits, _)")));
         }
-        let secret = v.is_secret();
-        // As for masked project variables: a shorter value would not be masked in job logs.
-        if secret && (v.value.trim().len() < 8 || v.value.trim().contains('\n')) {
-            return Err(bad(format!("`{key}`: a secret value must be a single line of at least 8 characters")));
+        if crate::run_vars::reserved(&key) {
+            return Err(bad(format!(
+                "`{key}` is a predefined variable: names starting with CI_ or GITLAB_ (and CI) cannot be set when \
+                 starting a pipeline"
+            )));
         }
-        out.push(PipelineVar { key, value: v.value, secret: Some(secret) });
+        // Left empty, there is nothing to hide: *Run pipeline* ticks Secret for a variable
+        // named `…_TOKEN` that this run may not need.
+        let secret = v.is_secret() && !v.value.trim().is_empty();
+        // Masked as typed: spaces around it (pasted with it) would not be printed by an
+        // unquoted `$VAR`, and the rest would show unmasked.
+        let value = if secret { v.value.trim().to_string() } else { v.value };
+        // As for masked project variables: a shorter value would not be masked in job logs.
+        if secret && (value.len() < 8 || value.contains('\n')) {
+            return Err(bad(format!(
+                "`{key}`: a secret value must be a single line of at least 8 characters (untick Secret for a value \
+                 that is not secret)"
+            )));
+        }
+        out.push(PipelineVar { key, value, secret: Some(secret), ..Default::default() });
     }
     Ok(out)
 }
@@ -647,31 +681,57 @@ mod tests {
         assert!(html.contains("href=\"/n/r/-/blob/main/docs/x.md\""));
     }
 
+    fn input(key: &str, value: &str, secret: Option<bool>) -> RunVarInput {
+        RunVarInput { key: key.into(), value: value.into(), secret }
+    }
+
     fn var(key: &str, value: &str, secret: Option<bool>) -> PipelineVar {
-        PipelineVar { key: key.into(), value: value.into(), secret }
+        PipelineVar { key: key.into(), value: value.into(), secret, ..Default::default() }
     }
 
     #[test]
     fn clean_vars_sets_the_secret_flag() {
-        let v = clean_vars(vec![var("A", "1", None), var("TOKEN", "s3cr3t-value", Some(true))]).unwrap();
+        let v = clean_vars(vec![input("A", "1", None), input("TOKEN", "s3cr3t-value", Some(true))]).unwrap();
         assert_eq!(v[0].secret, Some(false), "API calls without the flag: not secret");
         assert!(v[1].is_secret());
         // Shorter or multi-line values could not be masked in job logs.
-        assert!(clean_vars(vec![var("TOKEN", "short", Some(true))]).is_err());
-        assert!(clean_vars(vec![var("TOKEN", "line one\nline two", Some(true))]).is_err());
+        assert!(clean_vars(vec![input("TOKEN", "short", Some(true))]).is_err());
+        assert!(clean_vars(vec![input("TOKEN", "line one\nline two", Some(true))]).is_err());
+        assert!(clean_vars(vec![input("TOKEN", "   short  ", Some(true))]).is_err(), "8 characters without the spaces");
+        // Ticked by name but left empty: nothing to hide, not refused.
+        let empty = clean_vars(vec![input("ADMIN_TOKEN", "", Some(true))]).unwrap();
+        assert_eq!((empty[0].value.as_str(), empty[0].secret), ("", Some(false)));
         let stored = serde_json::to_string(&v).unwrap();
         assert!(stored.contains(r#""secret":false"#) && stored.contains(r#""secret":true"#));
+        // A secret pasted with spaces around it is kept (and masked) without them; other
+        // values stay as given.
+        let v = clean_vars(vec![input("TOKEN", "  s3cr3t-value \t", Some(true)), input("A", " 1 ", None)]).unwrap();
+        assert_eq!((v[0].value.as_str(), v[1].value.as_str()), ("s3cr3t-value", " 1 "));
+    }
+
+    /// Whoever starts a pipeline cannot pass for someone else (`GITLAB_USER_LOGIN`) or
+    /// change what the pipeline runs on (`CI_COMMIT_REF_NAME`).
+    #[test]
+    fn clean_vars_refuses_predefined_names() {
+        for key in ["CI", "CI_COMMIT_REF_NAME", "GITLAB_USER_LOGIN", " GITLAB_USER_EMAIL "] {
+            let e = clean_vars(vec![input("A", "1", None), input(key, "x", None)]).unwrap_err().to_string();
+            assert!(e.contains(&format!("`{}` is a predefined variable", key.trim())), "{e}");
+        }
+        assert!(clean_vars(vec![input("CICD_TARGET", "x", None), input("ci_lower", "x", None)]).is_ok());
     }
 
     #[test]
     fn list_hides_secret_and_older_values() {
         let old: Vec<PipelineVar> = serde_json::from_str(r#"[{"key":"A","value":"1"}]"#).unwrap();
         assert_eq!(old[0].secret, None);
-        let given = [old[0].clone(), var("B", "2", Some(false)), var("C", "s3cr3t-value", Some(true))];
+        let mut purged = var("D", "", Some(true));
+        purged.purged = true;
+        let given = [old[0].clone(), var("B", "2", Some(false)), var("C", "s3cr3t-value", Some(true)), purged];
         let rows: Vec<RowVar> = given.iter().map(RowVar::new).collect();
         assert!(rows[0].hidden && rows[0].value.is_empty(), "stored before the flag existed");
         assert!(!rows[1].hidden && rows[1].value == "2");
-        assert!(rows[2].hidden && rows[2].value.is_empty(), "a secret value is not in the page");
+        assert!(rows[2].hidden && rows[2].value.is_empty() && !rows[2].purged, "a secret value is not in the page");
+        assert!(rows[3].hidden && rows[3].purged);
     }
 
     #[test]

@@ -389,6 +389,27 @@ mod tests {
         assert_eq!(run(&mut m, &["abc abc"]), "abc abc");
     }
 
+    /// Values are matched as bytes: quotes, `$`, backslashes, regex and shell characters and
+    /// non-ASCII text are masked like letters (a token typed in *Run pipeline*, say).
+    #[test]
+    fn secrets_with_special_characters_are_masked() {
+        let secret = r#"glpat-Adm1n-T0ken-#$&'"<x>\n.*[a]{2}|(é)%s"#;
+        let mut m = Masker::new([secret]);
+        let out = run(&mut m, &[format!("curl -H 'Authorization: Bearer {secret}'\n").as_str()]);
+        assert_eq!(out, "curl -H 'Authorization: Bearer [MASKED]'\n");
+        let mut m = Masker::new([secret]);
+        let (a, b) = secret.split_at(secret.find('é').unwrap() + 'é'.len_utf8());
+        assert_eq!(run(&mut m, &["x=", a, b, ";"]), "x=[MASKED];", "split after a multi-byte character");
+        // Split inside the multi-byte character itself (bytes, as the job writes them).
+        let mut m = Masker::new([secret]);
+        let cut = secret.find('é').unwrap() + 1;
+        let mut out = m.push(b"x=");
+        out.extend(m.push(&secret.as_bytes()[..cut]));
+        out.extend(m.push(&secret.as_bytes()[cut..]));
+        out.extend(m.finish());
+        assert_eq!(String::from_utf8(out).unwrap(), "x=[MASKED]");
+    }
+
     #[test]
     fn multiline_secret_masked_per_line() {
         let key = "-----BEGIN KEY-----\nAAAABBBBCCCCDDDD\n-----END KEY-----";

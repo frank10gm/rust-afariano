@@ -20,26 +20,31 @@
   {% if !form_vars_error.is_empty() %}<div class="alert err">{% call ui::icon("failed") %}{% endcall %}<div>Could not read the variables of <code>.gitlab-ci.yml</code>: {{ form_vars_error }}</div></div>{% endif %}
   {% if !form_vars.is_empty() %}<input type="hidden" name="vars_from" value="{{ selected }}">{% endif %}
   {% for f in form_vars %}
-  <label class="field"><span><code>{{ f.key }}</code></span>
+  <div class="field">
+    <label for="form-var-{{ loop.index0 }}"><code>{{ f.key }}</code></label>
     <span class="hint">{{ f.description }}</span>
     <input type="hidden" name="var_key" value="{{ f.key }}">
+    <div class="var-row declared">
     {% if f.options.is_empty() %}
-    <input type="text" name="var_value" value="{{ f.value }}" autocomplete="off">
+    <input type="text" id="form-var-{{ loop.index0 }}" name="var_value" value="{{ f.value }}" autocomplete="off">
     {% else %}
-    <select name="var_value">
+    <select id="form-var-{{ loop.index0 }}" name="var_value">
       {% for o in f.options %}<option value="{{ o }}"{% if o.as_str() == f.value.as_str() %} selected{% endif %}>{{ o }}</option>{% endfor %}
     </select>
     {% endif %}
-  </label>
+      <label class="check inline"><input type="checkbox" name="var_secret" value="{{ loop.index0 }}"{% if f.secret %} checked{% endif %}><span>Secret</span></label>
+    </div>
+  </div>
   {% endfor %}
+  {% if !reserved_vars.is_empty() %}<p class="hint">Not offered here, because names starting with <code>CI_</code> or <code>GITLAB_</code> are predefined: {% for k in reserved_vars %}<code>{{ k }}</code> {% endfor %}(their <code>.gitlab-ci.yml</code> values apply).</p>{% endif %}
   <div class="field">
     <span>{% if form_vars.is_empty() %}Variables{% else %}Other variables{% endif %}</span>
-    <span class="hint">{% if form_vars.is_empty() %}They override project and YAML variables for this run only.{% else %}All of these override project and YAML variables for this run only. The ones above come from <code>.gitlab-ci.yml</code> (variables with a <code>description</code>).{% endif %} Tick <b>Secret</b> on a value that must not show in the pipeline list; it is masked in job logs too (single line, 8 characters or more).</span>
+    <span class="hint">{% if form_vars.is_empty() %}They override project and YAML variables for this run only.{% else %}All of these override project and YAML variables for this run only. The ones above come from <code>.gitlab-ci.yml</code> (variables with a <code>description</code>).{% endif %} Tick <b>Secret</b> for a password or token (single line, 8 characters or more): it is stored encrypted, masked in job logs, never shown again, and removed when the pipeline finishes, so its jobs cannot be retried afterwards. Names starting with <code>CI_</code> or <code>GITLAB_</code> are predefined and cannot be set.</span>
     {% for v in vars %}
     <div class="var-row">
       <input type="text" name="var_key" placeholder="Key" value="{{ v.key }}" autocomplete="off" aria-label="Variable key">
       <input type="text" name="var_value" placeholder="Value" value="{{ v.value }}" autocomplete="off" aria-label="Variable value">
-      <label class="check inline"><input type="checkbox" name="var_secret" value="{{ form_vars.len() + loop.index0 }}"{% if v.is_secret() %} checked{% endif %}><span>Secret</span></label>
+      <label class="check inline"><input type="checkbox" name="var_secret" value="{{ form_vars.len() + loop.index0 }}"{% if v.is_secret() %} checked{% endif %} data-secret-by-name><span>Secret</span></label>
     </div>
     {% endfor %}
   </div>

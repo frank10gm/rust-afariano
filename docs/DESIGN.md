@@ -147,6 +147,61 @@ Job statuses: `created` (waiting on deps) → `pending` (runner may take it) →
   never advertised, never pushable; `uploadpack.allowTipSHA1InWant`), so runners
   and retries still fetch it after a force push.
 
+## Run variables (`run_vars.rs`)
+
+Variables given when a pipeline is started (*Run pipeline*, `POST …/pipelines` with a
+personal or job token) are checked by `web::clean_vars` and stored with the pipeline in
+`pipelines.variables` (JSONB, one `{key, value, secret?, enc?, purged?}` per variable).
+
+- Names: `valid_var_key`, and never `CI`, `CI_*` or `GITLAB_*` (`run_vars::reserved`,
+  case-sensitive): `400`, or the form's error. GitLab allows overriding predefined
+  variables unless "restrict pipeline variables" is set; here run variables always come
+  last in a job's variables, so allowing them would let whoever starts a pipeline set
+  `GITLAB_USER_LOGIN` for a job someone else plays. `job_spec` also skips stored ones
+  with such names (accepted by earlier versions), with a note in the job log. Project
+  and YAML variables are not restricted (maintainers, and whoever pushes, control the
+  jobs anyway).
+- Secret values (`secret: true`: one line, 8+ characters after trimming, so the
+  runner's masker always applies) are stored encrypted with `secrets::Cipher` (the
+  CI/CD variable key) in `enc`, `value` empty, and `pipelines.holds_secrets` set
+  (migration 9). Rules are evaluated with the plain values at creation; `job_spec`
+  decrypts when a runner takes a job. A pipeline whose YAML is invalid stores them
+  `purged` at once, and its error text has secret and masked values replaced by
+  `[MASKED]` (an invalid pattern in `$A =~ $TOKEN` is quoted in the error).
+- Purge: `{key, value: "", secret: true, purged: true}`, `holds_secrets` cleared, in one
+  SQL `UPDATE` (`run_vars::PURGED`). `advance` purges, inside its transaction, once every
+  non-retried job is terminal: the "finished" test is on jobs, not on the pipeline
+  status, since a pipeline whose only open job is a manual one with `allow_failure`
+  reads `success` while that job can still be played. The reaper (every minute and at
+  startup) purges pipelines older than `RUST_AFARIANO_SECRET_RUN_VARIABLES_TTL_HOURS`
+  (default 24, computed from `created_at` with the current setting) and, as a backstop,
+  finished ones still holding values (e.g. encrypted at startup).
+- After a purge, or past the TTL before the reaper got to it (`run_vars::EXPIRED`, so a
+  failing reaper never extends the TTL): `play_job` and `retry_job` lock the pipeline row
+  (`FOR UPDATE`, as the purge does) and fail with `run_vars::SecretsPurged`, which
+  handlers turn into `409` naming the keys; pages disable or hide the buttons with the
+  same text (`JobRow::locked`, `retry_locked`). `assign` checks first (before protected
+  environments) and fails a queued job with `secret_variables_purged` and a log note:
+  that covers jobs nobody clicks, queued when the TTL ran out. A purge between that check
+  and `job_spec` fails the job the same way. A reaper purge of a finished pipeline can
+  still follow a retry it did not see (the subquery uses the statement's snapshot); the
+  retried job then fails at hand-out. Refusing at the click (rather than accepting the
+  retry and failing the job, as for expired artifacts) tells the person at once and
+  leaves no attempt that could never work.
+- Never echoed: the pipeline page and API list keys and `secret`/`purged` only; the list
+  shows `••••••` or `purged`; *Run pipeline* re-rendered after an error leaves secret
+  values out (declared variables fall back to their YAML default) and says so.
+- *Run pipeline* form: `.gitlab-ci.yml` variables with a `description` get a *Secret*
+  box too (no new YAML key), ticked when the name ends in `_TOKEN`, `_PASSWORD`,
+  `_SECRET` or `_KEY` (any case) and there are no `options`; free rows get it ticked by
+  `app.js` as such a name is typed, until the box is clicked. Declared variables named
+  like predefined ones are listed as not offered.
+- Upgrade: `run_vars::encrypt_legacy` (startup, after the CI/CD variables') encrypts the
+  plain text secret values of earlier versions and sets `holds_secrets`, also on rows
+  with `enc` entries but no flag (rolled back and upgraded again); the reaper then purges
+  the finished ones. `PipelineVar` and `RunVarInput` print `[MASKED]` for secret values
+  in `{:?}`.
+
 ## Artifacts (`artifacts.rs`, runner `artifacts.rs`)
 
 GitLab's job artifacts, built for one case first: a `plan` job keeps a Terraform plan

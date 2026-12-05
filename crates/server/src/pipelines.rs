@@ -164,8 +164,21 @@ pub async fn create(state: &AppState, np: NewPipeline<'_>) -> anyhow::Result<Cre
         Ok(ci::Outcome::NoPipeline { reason }) => return Ok(Created::Filtered(reason)),
         Ok(ci::Outcome::Empty) => return Ok(Created::Filtered("no job matched its rules".into())),
         Ok(ci::Outcome::Pipeline(plan)) => (Some(plan), None),
-        Err(e) => (None, Some(e.to_string())),
+        Err(e) => {
+            // Shown to everyone who can read the repository: no secret values in it.
+            let secrets: Vec<&str> = np
+                .variables
+                .iter()
+                .filter(|v| v.is_secret())
+                .map(|v| v.value.as_str())
+                .chain(project_vars.iter().filter(|v| v.masked).map(|v| v.value.as_str()))
+                .collect();
+            (None, Some(crate::run_vars::mask(&e.to_string(), &secrets)))
+        }
     };
+    // Secret values encrypted; with no job to run, not kept at all.
+    let variables = crate::run_vars::to_store(&state.cipher, &np.variables, plan.is_some());
+    let holds_secrets = variables.iter().any(|v| v.enc.is_some());
 
     let mut tx = state.db.begin().await?;
     let iid: i32 =
@@ -177,8 +190,8 @@ pub async fn create(state: &AppState, np: NewPipeline<'_>) -> anyhow::Result<Cre
     let (stages, yaml_vars) = plan.as_ref().map(|p| (p.stages.clone(), p.variables.clone())).unwrap_or_default();
     let pipeline_id: i64 = sqlx::query_scalar(
         "INSERT INTO pipelines (repo_id, iid, ref_name, ref_is_tag, sha, before_sha, source, status, variables, stages, \
-         yaml_vars, error, commit_title, created_by, finished_at, parent_job_id) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14, CASE WHEN $8 = 'failed' THEN now() END, $15) \
+         yaml_vars, error, commit_title, created_by, finished_at, parent_job_id, holds_secrets) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14, CASE WHEN $8 = 'failed' THEN now() END, $15, $16) \
          RETURNING id",
     )
     .bind(np.repo.id)
@@ -189,13 +202,14 @@ pub async fn create(state: &AppState, np: NewPipeline<'_>) -> anyhow::Result<Cre
     .bind(&np.before_sha)
     .bind(np.source)
     .bind(status)
-    .bind(Json(&np.variables))
+    .bind(Json(&variables))
     .bind(&stages)
     .bind(Json(&yaml_vars))
     .bind(&error)
     .bind(commit.as_ref().map(|c| c.subject.as_str()).unwrap_or(""))
     .bind(np.user.map(|u| u.id))
     .bind(np.parent_job_id)
+    .bind(holds_secrets)
     .fetch_one(&mut *tx)
     .await?;
     if let Some(plan) = &plan {
@@ -375,6 +389,13 @@ pub async fn advance(state: &AppState, pipeline_id: i64) -> anyhow::Result<()> {
     .bind(terminal)
     .fetch_one(&mut *tx)
     .await?;
+    // Finished: no job left that could still run without a retry. Not the pipeline status:
+    // one with a manual job that may fail reads `success` while the job can still be played.
+    if jobs.iter().all(|j| crate::models::is_terminal(&status[&j.id]))
+        && crate::run_vars::purge(&mut tx, pipeline_id).await?
+    {
+        tracing::info!(pipeline = pipeline_id, "secret run variables removed: pipeline finished");
+    }
     tx.commit().await?;
     // Every job change ends here, so this one call keeps the live pages current.
     state.pipeline_changed(repo_id, pipeline_id);
@@ -428,30 +449,36 @@ pub async fn assign(state: &AppState, runner: &Runner, features: &[String]) -> a
         .await?;
         let Some(job_id) = job_id else { break None };
         let mut downloads = crate::artifacts::Downloads::default();
-        let refusal = match crate::protected::handout_refusal(&mut tx, job_id).await? {
-            Some(note) => Some((crate::protected::FAILURE_REASON, note)),
-            None => match newer_deployment(&mut tx, job_id).await? {
-                Some(note) => Some(("outdated_deployment", note)),
-                None => {
-                    // GitLab: a job whose dependencies' artifacts expired or were deleted fails
-                    // instead of running without them.
-                    let job: Job = sqlx::query_as(sql!("SELECT {JOB_COLS} FROM jobs WHERE id = $1"))
-                        .bind(job_id)
-                        .fetch_one(&mut *tx)
-                        .await?;
-                    downloads = crate::artifacts::downloads(&mut tx, &state.cfg.data_dir, &job).await?;
-                    if !downloads.missing.is_empty() {
-                        Some((crate::artifacts::FAILURE_REASON, crate::artifacts::missing_note(&downloads.missing)))
-                    } else if !downloads.waiting.is_empty()
-                        || crate::artifacts::needs_feature(&job, &downloads) && !artifacts_ok
-                    {
-                        passed.push(job_id);
-                        continue;
-                    } else {
-                        None
+        let ttl = state.cfg.secret_run_variables_ttl_hours;
+        let refusal = if let Some(note) = crate::run_vars::handout_refusal(&mut tx, job_id, ttl).await? {
+            // Never run with an empty value in place of a removed secret.
+            Some((crate::run_vars::FAILURE_REASON, note))
+        } else {
+            match crate::protected::handout_refusal(&mut tx, job_id).await? {
+                Some(note) => Some((crate::protected::FAILURE_REASON, note)),
+                None => match newer_deployment(&mut tx, job_id).await? {
+                    Some(note) => Some(("outdated_deployment", note)),
+                    None => {
+                        // GitLab: a job whose dependencies' artifacts expired or were deleted fails
+                        // instead of running without them.
+                        let job: Job = sqlx::query_as(sql!("SELECT {JOB_COLS} FROM jobs WHERE id = $1"))
+                            .bind(job_id)
+                            .fetch_one(&mut *tx)
+                            .await?;
+                        downloads = crate::artifacts::downloads(&mut tx, &state.cfg.data_dir, &job).await?;
+                        if !downloads.missing.is_empty() {
+                            Some((crate::artifacts::FAILURE_REASON, crate::artifacts::missing_note(&downloads.missing)))
+                        } else if !downloads.waiting.is_empty()
+                            || crate::artifacts::needs_feature(&job, &downloads) && !artifacts_ok
+                        {
+                            passed.push(job_id);
+                            continue;
+                        } else {
+                            None
+                        }
                     }
-                }
-            },
+                },
+            }
         };
         match refusal {
             None => break Some((job_id, downloads.list)),
@@ -481,6 +508,9 @@ pub async fn assign(state: &AppState, runner: &Runner, features: &[String]) -> a
                 crate::artifacts::FAILURE_REASON => {
                     tracing::info!(job = id, "job not run: artifacts it depends on are gone")
                 }
+                crate::run_vars::FAILURE_REASON => {
+                    tracing::info!(job = id, "job not run: its pipeline's secret run variables were removed")
+                }
                 _ => tracing::info!(job = id, "outdated deployment job not run"),
             }
             advance(state, pipeline_id).await?;
@@ -508,6 +538,11 @@ pub async fn assign(state: &AppState, runner: &Runner, features: &[String]) -> a
         Ok(spec) => {
             tracing::info!(job = job_id, runner = %runner.name, "job assigned");
             Ok(Some(spec))
+        }
+        Err(e) if e.is::<crate::run_vars::SecretsPurged>() => {
+            state.logs.note(job_id, &format!("Not run: {e}")).await;
+            finish(state, job_id, "failed", None, Some(crate::run_vars::FAILURE_REASON)).await?;
+            Ok(None)
         }
         Err(e) => {
             tracing::error!(job = job_id, "building job spec: {e:#}");
@@ -682,12 +717,32 @@ async fn job_spec(
             proto::Variable { key: v.key.clone(), value: v.value.clone(), file: v.file, masked: v.masked },
         );
     }
+    // Removed since `assign` checked (the TTL ran out in between): `assign` fails the job
+    // with the same reason.
+    let purged = pipeline.purged_keys();
+    if !purged.is_empty() {
+        let note = crate::run_vars::purged_note(&purged, cfg.secret_run_variables_ttl_hours);
+        return Err(crate::run_vars::SecretsPurged(note).into());
+    }
+    let mut ignored = Vec::new();
     for v in &pipeline.variables.0 {
-        // A secret run variable is masked in the job log like a masked project variable.
-        vars.insert(
-            v.key.clone(),
-            proto::Variable { key: v.key.clone(), value: v.value.clone(), file: false, masked: v.is_secret() },
-        );
+        // Stored by an earlier version, which let a run set predefined variables: never
+        // over the real `GITLAB_USER_*` and `CI_*`.
+        if crate::run_vars::reserved(&v.key) {
+            ignored.push(format!("`{}`", v.key));
+            continue;
+        }
+        // A secret run variable is decrypted only now, and masked in the job log like a
+        // masked project variable.
+        let value = crate::run_vars::job_value(&state.cipher, v)?;
+        vars.insert(v.key.clone(), proto::Variable { key: v.key.clone(), value, file: false, masked: v.is_secret() });
+    }
+    if !ignored.is_empty() {
+        let keys = ignored.join(", ");
+        tracing::warn!(job = job.id, "run variables named like predefined ones ignored: {keys}");
+        let note =
+            format!("Ignored the run variables {keys}: predefined variables cannot be set when starting a pipeline.");
+        state.logs.note(job.id, &note).await;
     }
 
     let get = |k: &str| vars.get(k).map(|v| v.value.clone());
@@ -809,16 +864,36 @@ pub async fn cancel_pipeline(state: &AppState, pipeline_id: i64) -> anyhow::Resu
     advance(state, pipeline_id).await
 }
 
+/// Locks the row of `pipeline_id` until `tx` ends (as a purge does), and refuses with
+/// [`crate::run_vars::SecretsPurged`] when its secret run variables were removed or are
+/// past the TTL.
+async fn lock_pipeline(state: &AppState, tx: &mut Transaction<'_, Postgres>, pipeline_id: i64) -> anyhow::Result<()> {
+    let ttl = state.cfg.secret_run_variables_ttl_hours;
+    let (Json(vars), expired): (Json<Vec<PipelineVar>>, bool) =
+        sqlx::query_as(sql!("SELECT variables, {} FROM pipelines WHERE id = $1 FOR UPDATE", crate::run_vars::EXPIRED))
+            .bind(pipeline_id)
+            .bind(ttl as i32)
+            .fetch_one(&mut **tx)
+            .await?;
+    crate::run_vars::require_values(&vars, expired, ttl)?;
+    Ok(())
+}
+
+/// Fails with [`crate::run_vars::SecretsPurged`] when the pipeline's secret run variables
+/// were removed.
 pub async fn play_job(state: &AppState, job: &Job, user: &User) -> anyhow::Result<()> {
+    let mut tx = state.db.begin().await?;
+    lock_pipeline(state, &mut tx, job.pipeline_id).await?;
     let n = sqlx::query(
         "UPDATE jobs SET status = 'pending', queued_at = now(), updated_at = now(), started_by = $2 \
          WHERE id = $1 AND status = 'manual'",
     )
     .bind(job.id)
     .bind(user.id)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
+    tx.commit().await?;
     if n > 0 {
         state.jobs_ready.notify_waiters();
         advance(state, job.pipeline_id).await?;
@@ -827,14 +902,15 @@ pub async fn play_job(state: &AppState, job: &Job, user: &User) -> anyhow::Resul
 }
 
 /// Clone a finished job as a new pending one; downstream skipped jobs are
-/// re-evaluated once it finishes.
+/// re-evaluated once it finishes. Fails with [`crate::run_vars::SecretsPurged`] when the
+/// pipeline's secret run variables were removed.
 pub async fn retry_job(state: &AppState, job: &Job, user: &User) -> anyhow::Result<i64> {
     anyhow::ensure!(
         matches!(job.status.as_str(), "success" | "failed" | "canceled"),
         "only finished jobs can be retried"
     );
     let mut tx = state.db.begin().await?;
-    sqlx::query("SELECT id FROM pipelines WHERE id = $1 FOR UPDATE").bind(job.pipeline_id).execute(&mut *tx).await?;
+    lock_pipeline(state, &mut tx, job.pipeline_id).await?;
     let retried = sqlx::query("UPDATE jobs SET retried = TRUE WHERE id = $1 AND NOT retried")
         .bind(job.id)
         .execute(&mut *tx)
@@ -901,11 +977,16 @@ pub async fn retry_pipeline(state: &AppState, pipeline_id: i64, user: &User) -> 
     Ok(())
 }
 
-/// Background upkeep: lost runners, stale sessions.
+/// Background upkeep: lost runners, stale sessions, expired artifacts, secret run
+/// variables past their time. Runs at startup, then every minute.
 pub async fn reaper(state: std::sync::Arc<AppState>) {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
     loop {
         tick.tick().await;
+        // First and on its own: nothing else failing keeps a secret stored longer.
+        if let Err(e) = crate::run_vars::purge_due(&state).await {
+            tracing::warn!("reaper: removing secret run variables: {e:#}");
+        }
         if let Err(e) = reap_once(&state).await {
             tracing::warn!("reaper: {e:#}");
         }

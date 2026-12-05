@@ -16,7 +16,7 @@
       <span>{% call ui::i("commit") %}{% endcall %}<a class="sha" href="{{ commit_url }}">{{ p.sha_short }}</a></span>
       <span>{% call ui::i("calendar") %}{% endcall %}{{ created_at }}</span>
       {% if !p.duration.is_empty() %}<span>{% call ui::i("clock") %}{% endcall %}<span{% if let Some(s) = p.elapsed %} data-elapsed="{{ s }}"{% endif %}>{{ p.duration }}</span></span>{% endif %}
-      {% if !variables.is_empty() %}<span>Variables {% for v in variables %}<code>{{ v }}</code> {% endfor %}</span>{% endif %}
+      {% if !variables.is_empty() %}<span>Variables {% for v in variables %}<code>{{ v.key }}</code>{% if v.purged %} <span class="hint" title="Its value was removed when the pipeline finished, or once it was too old">(secret, purged)</span>{% else if v.secret %} <span class="hint">(secret)</span>{% endif %} {% endfor %}</span>{% endif %}
     </div>
   </div>
   <div class="actions">
