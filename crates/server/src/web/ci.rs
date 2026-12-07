@@ -26,7 +26,7 @@ use crate::models::{
 };
 use crate::pipelines::{self, CI_FILE, Created, NewPipeline};
 use crate::protected::{self, Actor};
-use crate::run_vars;
+use crate::run_vars::{self, Policy};
 use crate::util::ago;
 
 #[derive(Template)]
@@ -105,6 +105,9 @@ struct NewPipelinePage {
     /// form, since a run cannot set them.
     reserved_vars: Vec<String>,
     vars: Vec<RunVarInput>,
+    /// The repository's setting: `any` (free rows too), `declared` (only `form_vars`) or
+    /// `none` (no variables at all).
+    policy: &'static str,
 }
 
 /// A variable of `.gitlab-ci.yml` offered on *Run pipeline*, and whether it is secret.
@@ -233,7 +236,11 @@ async fn new_pipeline_page(
     vars: Vec<RunVarInput>,
 ) -> AppResult<Response> {
     let refs = state.git(repo.id).refs().await?;
-    let (declared, form_vars_error) = load_form_vars(state, repo, &selected).await;
+    let policy = repo.variables_policy();
+    let (declared, form_vars_error) = match policy {
+        Policy::None => Default::default(),
+        _ => load_form_vars(state, repo, &selected).await,
+    };
     let (reserved, declared): (Vec<FormVariable>, Vec<FormVariable>) =
         declared.into_iter().partition(|f| crate::run_vars::reserved(&f.key));
     let mut form_vars: Vec<FormRow> = declared.into_iter().map(FormRow::new).collect();
@@ -245,7 +252,15 @@ async fn new_pipeline_page(
         *msg = format!("{msg} {again}").trim_start().to_string();
     }
     vars.retain(|v| !v.key.is_empty() || !v.value.is_empty());
-    let free_rows = if form_vars.is_empty() { 3 } else { vars.len() + 1 };
+    let free_rows = match policy {
+        // Only the declared ones: no free rows (an error names any other one given).
+        Policy::Declared | Policy::None => {
+            vars.clear();
+            0
+        }
+        Policy::Any if form_vars.is_empty() => 3,
+        Policy::Any => vars.len() + 1,
+    };
     while vars.len() < free_rows {
         vars.push(RunVarInput::default());
     }
@@ -261,6 +276,7 @@ async fn new_pipeline_page(
         form_vars_error,
         reserved_vars: reserved.into_iter().map(|f| f.key).collect(),
         vars,
+        policy: policy.as_str(),
     })
 }
 
@@ -348,6 +364,7 @@ pub async fn run_pipeline(
         }
         Created::Filtered(reason) => format!("No pipeline was created: {reason}."),
         Created::NoConfig => format!("There is no {CI_FILE} on `{ref_name}`."),
+        Created::NotAccepted(why) => format!("No pipeline was created: {why}."),
     };
     new_pipeline_page(&state, user, &repo, role, target, msg, String::new(), vars).await
 }
@@ -886,7 +903,19 @@ mod tests {
             mirror_url: None,
             prevent_outdated_deploys: true,
             list_shows_variables,
+            pipeline_variables: "any".into(),
+            job_token_pipelines: true,
         }
+    }
+
+    /// A value a later version wrote (then rolled back) is not taken for the default.
+    #[test]
+    fn an_unknown_variables_setting_accepts_none() {
+        let mut repo = test_repo(false);
+        repo.pipeline_variables = "maintainers".into();
+        assert_eq!(repo.variables_policy(), Policy::None);
+        repo.pipeline_variables = "declared".into();
+        assert_eq!(repo.variables_policy(), Policy::Declared);
     }
 
     fn pipelines_page(repo: &Repo, role: Role, pipelines: Vec<PipelineRow>) -> String {

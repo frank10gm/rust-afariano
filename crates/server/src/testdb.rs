@@ -247,6 +247,11 @@ impl TestApp {
         answer(resp.expect("request")).await
     }
 
+    pub async fn api_patch(&self, token: &str, path: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
+        let resp = self.http.patch(format!("{}/api/v1{path}", self.url)).bearer_auth(token).json(&body).send().await;
+        answer(resp.expect("request")).await
+    }
+
     pub async fn api_get(&self, token: &str, path: &str) -> (u16, serde_json::Value) {
         let resp = self.http.get(format!("{}/api/v1{path}", self.url)).bearer_auth(token).send().await;
         answer(resp.expect("request")).await

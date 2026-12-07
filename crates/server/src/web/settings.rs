@@ -425,6 +425,8 @@ struct RepoSettingsPage {
     user: User,
     nav: RepoNav,
     repo: Repo,
+    /// Choices of *Variables when starting a pipeline*: `(value, label, selected)`.
+    variable_policies: Vec<(&'static str, &'static str, bool)>,
     branches: Vec<String>,
     variables: Vec<VarRow>,
     members: Vec<MemberRow>,
@@ -489,8 +491,13 @@ async fn settings_page(state: &Shared, user: User, repo: Repo, error: String, no
             name: e.name,
         })
         .collect();
+    let variable_policies = crate::run_vars::Policy::ALL
+        .into_iter()
+        .map(|p| (p.as_str(), p.label(), p == repo.variables_policy()))
+        .collect();
     render(RepoSettingsPage {
         user,
+        variable_policies,
         mirror,
         protected_envs,
         nav: RepoNav::new(&repo, Role::Maintain, "settings"),
@@ -533,6 +540,9 @@ pub struct RepoForm {
     pipelines_on_push: Option<String>,
     prevent_outdated_deploys: Option<String>,
     list_shows_variables: Option<String>,
+    #[serde(default)]
+    pipeline_variables: String,
+    job_token_pipelines: Option<String>,
 }
 
 pub async fn update_repo(
@@ -549,6 +559,9 @@ pub async fn update_repo(
         pipelines_on_push: checked(&f.pipelines_on_push),
         prevent_outdated_deploys: checked(&f.prevent_outdated_deploys),
         list_shows_variables: checked(&f.list_shows_variables),
+        // An older page (no such field) keeps what is set.
+        pipeline_variables: crate::run_vars::Policy::parse(&f.pipeline_variables).unwrap_or(repo.variables_policy()),
+        job_token_pipelines: checked(&f.job_token_pipelines),
     };
     if let Err(e) = crate::ops::update_repo(&state, &repo, settings).await? {
         return settings_page(&state, user, repo, e.into(), String::new()).await;

@@ -29,12 +29,35 @@ auth=(-H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json")
 |---|---|---|
 | `POST /repos` | admin | `{"namespace", "name", "description"?, "default_branch"?, "protected_branches"?: [..], "pipelines_on_push"?, "mirror"?}` → `201` repository; `mirror` as in `PUT …/mirror` below |
 | `GET /repos/{ns}/{name}` | read | repository |
-| `PATCH /repos/{ns}/{name}` | maintain | any of `description`, `default_branch`, `protected_branches` (list, replaces), `pipelines_on_push`, `prevent_outdated_deploys`, `list_shows_variables` → repository |
+| `PATCH /repos/{ns}/{name}` | maintain | any of `description`, `default_branch`, `protected_branches` (list, replaces), `pipelines_on_push`, `prevent_outdated_deploys`, `list_shows_variables`, `pipeline_variables`, `job_token_pipelines` → repository |
 
 A repository is `{"path", "description", "default_branch", "protected_branches",
-"pipelines_on_push", "prevent_outdated_deploys", "list_shows_variables", "mirror_url", "role", "web_url",
+"pipelines_on_push", "prevent_outdated_deploys", "list_shows_variables",
+"pipeline_variables", "job_token_pipelines", "mirror_url", "role", "web_url",
 "http_url", "ssh_url"}`, where `role` is the caller's and `mirror_url` is `null`
 unless the repository is a pull mirror.
+
+`pipeline_variables` says which variables a pipeline may be started with (`POST
+…/pipelines`, *Run pipeline*, and a job's `CI_JOB_TOKEN`), like GitLab's *Minimum role to
+use pipeline variables*:
+
+- `any` (default): any name but the predefined ones (`CI`, `CI_…`, `GITLAB_…`).
+- `declared`: only the top-level `.gitlab-ci.yml` variables that have a `description`
+  (those *Run pipeline* offers), read from the commit the pipeline will run; for one with
+  `options`, a value among them.
+- `none`: no variables at all.
+
+Anything else in a `PATCH` is `400`. `job_token_pipelines` (default `true`): `false`
+refuses pipelines started with a job token (`403`). Pipelines already started keep
+running, except that when a runner would take one of their jobs, it fails instead if its
+pipeline was started with variables `pipeline_variables` no longer accepts
+(`failure_reason` `run_variables_not_accepted`), or by a job while `job_token_pipelines` is
+now off (`job_token_pipelines_disabled`).
+
+```sh
+curl "${auth[@]}" -X PATCH $API/repos/acme/site -d '{"pipeline_variables": "declared",
+  "job_token_pipelines": false}'
+```
 
 ```sh
 curl "${auth[@]}" -X POST $API/repos -d '{"namespace": "acme", "name": "site",
@@ -135,7 +158,7 @@ curl "${auth[@]}" -X PUT "$API/repos/acme/site/protected_environments/review%2F*
 
 | Call | Role | Body / answer |
 |---|---|---|
-| `POST /repos/{ns}/{name}/pipelines` | write | `{"ref", "variables"?: [{"key", "value", "secret"?}]}` → `201 {"iid", "web_url"}`; `400` for a key named like a predefined variable (`CI`, `CI_…`, `GITLAB_…`). `"secret": true` (a single line of 8 characters or more; spaces around it are removed) stores the value encrypted, masks it in job logs, never returns or shows it, and removes it once every job of the pipeline is finished or `RUST_AFARIANO_SECRET_RUN_VARIABLES_TTL_HOURS` after it started (see below) |
+| `POST /repos/{ns}/{name}/pipelines` | write | `{"ref", "variables"?: [{"key", "value", "secret"?}]}` → `201 {"iid", "web_url"}`; `400` for a key named like a predefined variable (`CI`, `CI_…`, `GITLAB_…`), or one the repository's `pipeline_variables` does not accept (the message names the keys, never values; nothing starts); `403` with a job token when `job_token_pipelines` is off. `"secret": true` (a single line of 8 characters or more; spaces around it are removed) stores the value encrypted, masks it in job logs, never returns or shows it, and removes it once every job of the pipeline is finished or `RUST_AFARIANO_SECRET_RUN_VARIABLES_TTL_HOURS` after it started (see below) |
 | `GET /repos/{ns}/{name}/pipelines/{iid}` | read | pipeline |
 | `POST /repos/{ns}/{name}/pipelines/{iid}/retry` | write | retries failed and canceled jobs → pipeline; `403` if one deploys to a protected environment the caller may not deploy to; `409` once its secret run variables were removed |
 | `POST /repos/{ns}/{name}/pipelines/{iid}/cancel` | write | → pipeline |
@@ -157,10 +180,13 @@ A job's `artifacts` is `null` or `{"size", "created_at", "expire_at", "access", 
 `started_by_job` is `{"id", "name", "pipeline_iid"}` for a pipeline a job started with
 its job token, else `null`; `started_pipelines` lists the `iid`s its own jobs started.
 A job's `failure_reason` is `null` or, among others, `outdated_deployment`,
-`protected_environment`, `missing_dependency_failure` or `secret_variables_purged`: the
-job did not run (*Prevent outdated deployment jobs*, *Protected environments* above, the
-artifacts of a job it depends on expired or were deleted, its log names that job; or its
-pipeline's secret run variables had been removed, see below).
+`protected_environment`, `missing_dependency_failure`, `secret_variables_purged`,
+`run_variables_not_accepted` or `job_token_pipelines_disabled`: the job did not run
+(*Prevent outdated deployment jobs*, *Protected environments* above, the artifacts of a
+job it depends on expired or were deleted, its log names that job; its pipeline's secret
+run variables had been removed, see below; its pipeline was started with variables
+`pipeline_variables` no longer accepts; or a job started its pipeline and
+`job_token_pipelines` has been turned off since).
 
 **Secret run variables** live only as long as the pipeline needs them. They are stored
 encrypted and removed as soon as every job of the pipeline is finished (`success`,
@@ -191,9 +217,13 @@ that account as the pipeline's creator, so a job started by someone who may not 
 does not deploy through a pipeline it starts. The token works only while
 the job runs and only for its own repository; it starts pipelines only on the job's own
 `ref` (`400` otherwise), so they see no variables the job's pipeline could not, and a
-pipeline started this way cannot start another (`400`), so jobs cannot loop. A typical
-use: a push pipeline whose only job decides whether to release, then starts the
-release pipeline:
+pipeline started this way cannot start another (`400`), so jobs cannot loop. Its
+variables are held to the repository's `pipeline_variables` like any other, and a
+repository with `job_token_pipelines` off refuses such calls (`403`), and fails the jobs
+of pipelines started that way before it was turned off: code a job runs (a dependency it
+installs) could otherwise start a pipeline that receives the protected variables of the
+job's branch or tag. A typical use: a push pipeline whose only job
+decides whether to release, then starts the release pipeline:
 
 ```sh
 curl -s -X POST -H "Authorization: Bearer $CI_JOB_TOKEN" -H "Content-Type: application/json" \
@@ -251,3 +281,8 @@ that job. The protocol is in `crates/proto`; two calls carry artifacts:
 
 A runner says what it supports in the `features` of its requests (`RunnerHello`):
 without `"artifacts"` it is never given a job that keeps artifacts or downloads some.
+
+A job's `git` says whether its branch or tag is protected (`ref_protected`) and which
+repository it is (`project_id`), both from 0.11.0 on: runners reuse a checkout only for
+the next job of the same repository and protection, and go by these fields, never by
+`CI_COMMIT_REF_PROTECTED` or `CI_PROJECT_ID` (which `.gitlab-ci.yml` can set).

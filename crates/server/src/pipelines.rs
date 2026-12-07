@@ -40,6 +40,9 @@ pub enum Created {
     Filtered(String),
     /// No `.gitlab-ci.yml` at that commit.
     NoConfig,
+    /// The repository does not accept these run variables (`pipeline_variables`): why,
+    /// naming them. Nothing was created.
+    NotAccepted(String),
 }
 
 /// Facts about the ref/commit/user every predefined variable is built from.
@@ -138,6 +141,12 @@ pub async fn create(state: &AppState, np: NewPipeline<'_>) -> anyhow::Result<Cre
         return Ok(Created::NoConfig);
     };
     let yaml = String::from_utf8_lossy(&yaml).into_owned();
+    // Every way of starting a pipeline with variables comes here: the web form, the API and
+    // a job's token. Checked against the `.gitlab-ci.yml` of the commit that will run.
+    let given = np.variables.iter().map(|v| (v.key.as_str(), v.value.as_str()));
+    if let Err(e) = crate::run_vars::check(np.repo.variables_policy(), &yaml, &np.ref_name, given) {
+        return Ok(Created::NotAccepted(e.0));
+    }
     let commit = git.commit(&np.sha).await?;
     let facts = RefFacts {
         repo: np.repo,
@@ -544,6 +553,23 @@ pub async fn assign(state: &AppState, runner: &Runner, features: &[String]) -> a
             finish(state, job_id, "failed", None, Some(crate::run_vars::FAILURE_REASON)).await?;
             Ok(None)
         }
+        Err(e) if e.is::<JobTokenPipelinesOff>() => {
+            tracing::info!(
+                job = job_id,
+                "job not run: its pipeline was started by a job, which the repository no longer allows"
+            );
+            state.logs.note(job_id, &format!("Not run: {e}.")).await;
+            finish(state, job_id, "failed", None, Some(JOB_TOKEN_PIPELINES_OFF_REASON)).await?;
+            Ok(None)
+        }
+        Err(e) if e.is::<crate::run_vars::NotAccepted>() => {
+            tracing::info!(job = job_id, "job not run: its pipeline's run variables are no longer accepted");
+            let note =
+                format!("Not run: this pipeline was started with variables the repository no longer accepts. {e}.");
+            state.logs.note(job_id, &note).await;
+            finish(state, job_id, "failed", None, Some(crate::run_vars::NOT_ACCEPTED_REASON)).await?;
+            Ok(None)
+        }
         Err(e) => {
             tracing::error!(job = job_id, "building job spec: {e:#}");
             state.logs.note(job_id, &format!("rust-afariano could not prepare this job: {e:#}")).await;
@@ -631,6 +657,17 @@ fn put(map: &mut BTreeMap<String, proto::Variable>, key: &str, value: impl Into<
     );
 }
 
+/// `failure_reason` of a job whose pipeline a job started with its `CI_JOB_TOKEN`, when the
+/// repository stopped allowing that after the pipeline started.
+pub const JOB_TOKEN_PIPELINES_OFF_REASON: &str = "job_token_pipelines_disabled";
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "a job started this pipeline with its CI_JOB_TOKEN, and the repository no longer lets jobs start pipelines \
+     (Settings → General)"
+)]
+struct JobTokenPipelinesOff;
+
 async fn job_spec(
     state: &AppState,
     job: &Job,
@@ -640,6 +677,10 @@ async fn job_spec(
 ) -> anyhow::Result<proto::JobSpec> {
     let pipeline = get_pipeline(state, job.pipeline_id).await?;
     let repo = state.repo_by_id(job.repo_id).await?;
+    // Turned off after a job started this pipeline: none of its jobs runs (`assign` fails them).
+    if pipeline.parent_job_id.is_some() && !repo.job_token_pipelines {
+        return Err(JobTokenPipelinesOff.into());
+    }
     // GITLAB_USER_*: who played or retried the job, else who started the pipeline.
     let user = match job.started_by.or(pipeline.created_by) {
         Some(id) => {
@@ -725,6 +766,7 @@ async fn job_spec(
         return Err(crate::run_vars::SecretsPurged(note).into());
     }
     let mut ignored = Vec::new();
+    let mut given = Vec::new();
     for v in &pipeline.variables.0 {
         // Stored by an earlier version, which let a run set predefined variables: never
         // over the real `GITLAB_USER_*` and `CI_*`.
@@ -735,7 +777,19 @@ async fn job_spec(
         // A secret run variable is decrypted only now, and masked in the job log like a
         // masked project variable.
         let value = crate::run_vars::job_value(&state.cipher, v)?;
+        given.push((v.key.clone(), value.clone()));
         vars.insert(v.key.clone(), proto::Variable { key: v.key.clone(), value, file: false, masked: v.is_secret() });
+    }
+    // The repository's setting may have become stricter since the pipeline started: what it
+    // no longer accepts does not reach a job (`assign` fails the job).
+    let policy = repo.variables_policy();
+    if !given.is_empty() && policy != crate::run_vars::Policy::Any {
+        let yaml = match state.git(repo.id).blob(&pipeline.sha, CI_FILE, 1 << 20).await? {
+            Some((_, yaml)) => String::from_utf8_lossy(&yaml).into_owned(),
+            None => String::new(),
+        };
+        let pairs = given.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+        crate::run_vars::check(policy, &yaml, &pipeline.ref_name, pairs)?;
     }
     if !ignored.is_empty() {
         let keys = ignored.join(", ");
@@ -779,6 +833,8 @@ async fn job_spec(
             ref_is_tag: pipeline.ref_is_tag,
             depth,
             strategy,
+            ref_protected: Some(protected),
+            project_id: Some(repo.id),
         },
         image,
         services,

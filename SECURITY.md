@@ -61,6 +61,46 @@ Know these before you deploy:
   never share one between teams that do not trust each other: runners serve
   every repository, so a job from one repository can reach what jobs from
   another leave on the same machine.
+- **Checkouts on runners.** A runner keeps one checkout per project and slot for the
+  next job (`GIT_STRATEGY: fetch`), and jobs write to it (docker jobs as root). It
+  reuses one only for a job of the same project (the server's id for it: a repository
+  deleted and made again under the same path is another) whose branch or tag has the
+  same protection, as the server says (not `CI_COMMIT_REF_PROTECTED`, which
+  `.gitlab-ci.yml` can set); any other job gets an empty directory, so an unprotected
+  branch's job (or a dependency it installs) cannot leave a changed script for a
+  protected job, nor read what a protected job left. The record of whose a checkout is
+  lives outside every checkout and container. When it reuses one, it keeps only the pack
+  files its own fetch wrote in `.git`, checked unchanged (length, then SHA-256; never
+  through a link, nor waiting on a FIFO), and writes everything else again, files
+  included: a change hidden from git (`skip-worktree`), files left inside a submodule's
+  directory (where `git clean` does not look), planted objects, hooks, config,
+  alternates or replace refs never reach the next job. The runner's own git runs on the
+  host and sees no job variable but `GIT_LFS_SKIP_SMUDGE`; job variables named `LD_*`,
+  `DYLD_*` or `GODEBUG` never reach the runner's `docker` command (a list of names
+  refused, not of names allowed: with `DOCKER_HOST=ssh://…`, `SSH_ASKPASS` would still
+  reach `ssh` if it asked for a password). Know the limits:
+  - Between jobs of the same project and protection (two protected branches, say), a job
+    with `GIT_STRATEGY: none` sees the directory as the last one left it, as in GitLab.
+    Third-party code in a protected job can leave files there for such a job: give
+    deployments that use `none` their files through `artifacts`.
+  - The shell executor runs jobs as the runner's user, who can rewrite the records, the
+    checkouts of every project and the runner itself: no isolation between its jobs.
+    Use the docker executor where protected variables matter. A privileged docker runner
+    (`--privileged`, for docker-in-docker) is root on its host, so the same holds.
+  - Runners before 0.11.0 reuse checkouts across refs and keep `.git` as it is (apart
+    from hooks and config): upgrade them. A runner of this version talking to an older
+    server never reuses a checkout.
+  - One runner per builds directory. Two runners of the same user without their own
+    `--builds-dir` share slots, checkouts and records, and a protected and an
+    unprotected job can end up in one directory at once; nothing stops that yet.
+  - A job container that outlives its runner (a crash, a failed `docker rm`) is not
+    removed when the runner starts again, and can still write to that slot's checkout
+    while the next job of the same project and protection uses it. After a runner
+    crash, remove leftover `rust-afariano.job` containers before restarting it.
+  - The job script starts with `bash` without `-p`, as with GitLab's runner: `BASH_ENV`
+    and exported functions in the environment apply. `-p` would stop only those (not
+    `LD_PRELOAD`, `NODE_OPTIONS` and the like) and break images that rely on
+    `ENV BASH_ENV`; keeping run variables out is the repository setting's job (below).
 - **CI/CD variables** are encrypted at rest with the server's secret key, and
   decrypted when a job starts. Members with *maintain* access and administrators
   can read their values in the UI; each read is logged (`variable value shown`,
@@ -104,7 +144,18 @@ Know these before you deploy:
   or by a job with its `CI_JOB_TOKEN`) cannot be named like predefined variables
   (`CI`, `CI_*`, `GITLAB_*`; refused with `400` or a form error): whoever starts a
   pipeline cannot change who its jobs say ran them (`GITLAB_USER_*`) or what they run
-  on. Values marked *secret* (a credential typed when starting a pipeline) are stored
+  on. Each repository chooses which others it accepts (*Settings → General → Variables
+  when starting a pipeline*): any (the default), only those its `.gitlab-ci.yml`
+  declares with a `description` (read from the commit that runs; with `options`, one of
+  them), or none. A run variable can set `BASH_ENV`, `LD_PRELOAD`, `NODE_OPTIONS`,
+  `GIT_*`, `TF_CLI_ARGS`… and run code before any of the repository's, in every job of
+  the pipeline, including those that receive protected variables and a manual deployment
+  someone else plays later: no list of names covers them all. For a repository whose
+  protected branches or tags receive credentials, choose *only those declared* (or
+  *none*), so only the variables the repository chose to offer can be given; a job of a
+  pipeline started earlier with others then fails instead of running. Jobs can be kept
+  from starting pipelines at all (*Jobs may start pipelines with their `CI_JOB_TOKEN`*,
+  off: `403`). Values marked *secret* (a credential typed when starting a pipeline) are stored
   encrypted with the key of the CI/CD variables, decrypted only when a runner takes a
   job, masked in job logs, and never shown in pages or API answers (not even back in
   *Run pipeline* after a mistake). They are removed from the database as soon as every
@@ -127,11 +178,23 @@ Know these before you deploy:
   - A pipeline waiting on a manual job keeps its secrets until that job is played and
     done, or the TTL ends: a manual job that may fail (GitLab's default) leaves the
     pipeline *passed* while it can still be played.
-  - Only predefined names are refused: a run variable can still set `PATH`, `BASH_ENV`,
-    `LD_PRELOAD`, `GIT_STRATEGY` and the like for every job of the pipeline, including
-    a manual deployment someone else plays later, who sees only the key of a secret
-    one. For deployments that need an approval, protect the environment and keep the
-    deployment's inputs in CI/CD variables scoped to it.
+  - With the default (*any*), only predefined names are refused: a run variable can
+    still set `PATH`, `BASH_ENV`, `LD_PRELOAD`, `GIT_STRATEGY` and the like for every job
+    of the pipeline, including a manual deployment someone else plays later, who sees
+    only the key of a secret one. With *only those declared*, the declared variables'
+    values are still free text (unless `options` limits them): quote them in scripts, and
+    do not declare names that change how programs start. For deployments that need an
+    approval, protect the environment and keep the deployment's inputs in CI/CD
+    variables scoped to it.
+  - *Only those declared* trusts the `.gitlab-ci.yml` of the commit that runs, and
+    branches have no push protection yet: anyone who can push can declare any name
+    with a `description` on their branch, `main` included. The setting holds against
+    code a job runs (its `CI_JOB_TOKEN`) and people who start pipelines without
+    pushing, not against people who can push.
+  - The setting limits the variables, not who may start a pipeline: anyone with write
+    access can still start one on a protected branch, and with job tokens on, so can
+    code a job runs (on the job's own branch or tag), with no variables. That pipeline
+    runs the ref's own `.gitlab-ci.yml`, with its protected variables.
   - Masking hides exact values only, as for masked CI/CD variables: a job can always
     print a secret transformed, and anyone who can push can change what jobs do with
     it. Spaces around a secret value are removed when it is given; a value with tabs, or
@@ -154,7 +217,15 @@ Know these before you deploy:
   SHA-256 hashes. Job tokens are valid only while their job runs, and only for
   their own repository: cloning it, reading its pipelines, and starting a
   pipeline on the job's own branch or tag (`POST …/pipelines`). That pipeline
-  sees the variables the job's own pipeline sees, and cannot start another.
+  sees the variables the job's own pipeline sees, and cannot start another. Any code
+  the job runs holds the token, a dependency it installs included: a job on a tag (tags
+  are protected) or a protected branch can start a pipeline there whose jobs receive
+  the protected variables, even those scoped to environments the job itself does not
+  deploy to. Turn *Jobs may start pipelines with their `CI_JOB_TOKEN`* off
+  (`job_token_pipelines`) where no job needs it: such calls are then refused (`403`),
+  and the jobs of pipelines a job started earlier fail instead of running
+  (`job_token_pipelines_disabled`), a manual deployment played later included. Changes
+  to either setting are logged with the old and new values.
 - **Pull mirrors** copy a repository from another server (GitHub, Bitbucket, …)
   and refuse pushes, so the upstream decides what runs: anyone who can push to
   the upstream's protected branch reaches the protected variables here. Protect

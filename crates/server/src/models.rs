@@ -42,12 +42,27 @@ pub struct Repo {
     pub prevent_outdated_deploys: bool,
     /// The pipeline list shows each run's variables instead of the commit title.
     pub list_shows_variables: bool,
+    /// Which variables a pipeline may be started with: `any`, `declared` or `none`
+    /// ([`crate::run_vars::Policy`]).
+    pub pipeline_variables: String,
+    /// A job may start a pipeline of this repository with its `CI_JOB_TOKEN`.
+    pub job_token_pipelines: bool,
 }
 
 pub const REPO_COLS: &str = "id, namespace, name, description, default_branch, protected_branches, pipelines_on_push, \
-     created_at, pushed_at, mirror_url, prevent_outdated_deploys, list_shows_variables";
+     created_at, pushed_at, mirror_url, prevent_outdated_deploys, list_shows_variables, pipeline_variables, \
+     job_token_pipelines";
 
 impl Repo {
+    /// Which variables a pipeline may be started with. A value this version does not know
+    /// (written by a later one, then rolled back) accepts none rather than any.
+    pub fn variables_policy(&self) -> crate::run_vars::Policy {
+        crate::run_vars::Policy::parse(&self.pipeline_variables).unwrap_or_else(|| {
+            tracing::warn!(repo = %self.path(), value = %self.pipeline_variables, "unknown pipeline_variables: accepting none");
+            crate::run_vars::Policy::None
+        })
+    }
+
     pub fn is_mirror(&self) -> bool {
         self.mirror_url.is_some()
     }

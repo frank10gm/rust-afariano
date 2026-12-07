@@ -205,7 +205,9 @@ pub struct TriggerBody {
 /// only on its own ref, as the account the job runs for (who played or retried it, else
 /// who started its pipeline), so it reaches no variables its own pipeline could not and
 /// no protected environment that account may not deploy to; and a pipeline started this
-/// way starts no more, so jobs cannot loop.
+/// way starts no more, so jobs cannot loop. A repository can refuse job tokens here
+/// altogether (`job_token_pipelines`), and limit the variables of every pipeline
+/// (`pipeline_variables`, checked by `pipelines::create`).
 pub async fn trigger_pipeline(
     State(state): State<Shared>,
     Path((ns, name)): Path<(String, String)>,
@@ -219,6 +221,13 @@ pub async fn trigger_pipeline(
         }
         ApiCaller::Job(job) => {
             let repo = crate::access::job_repo(&state, &job, &ns, &name).await?;
+            if !repo.job_token_pipelines {
+                return Err(AppError::Denied(format!(
+                    "{} does not let jobs start pipelines with their CI_JOB_TOKEN (Settings → General); start it \
+                     with a personal access token, or from Run pipeline",
+                    repo.path()
+                )));
+            }
             let up = pipelines::get_pipeline(&state, job.pipeline_id).await?;
             if up.parent_job_id.is_some() {
                 return Err(bad("a pipeline started by a job cannot start more pipelines"));
@@ -288,5 +297,6 @@ pub async fn trigger_pipeline(
             .into_response()),
         Created::Filtered(reason) => Err(bad(format!("no pipeline: {reason}"))),
         Created::NoConfig => Err(bad(format!("no {} at {}", pipelines::CI_FILE, body.ref_name))),
+        Created::NotAccepted(why) => Err(bad(why)),
     }
 }

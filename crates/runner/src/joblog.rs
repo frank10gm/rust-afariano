@@ -203,6 +203,12 @@ impl JobLog {
         self.inner.wake.notify_one();
     }
 
+    /// What the log holds and was not sent yet, as text.
+    #[cfg(test)]
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.inner.state.lock().unwrap().buf).into_owned()
+    }
+
     fn take(&self) -> (Vec<u8>, bool) {
         let mut st = self.inner.state.lock().unwrap();
         (std::mem::take(&mut st.buf), st.closed)

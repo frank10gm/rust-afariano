@@ -4,6 +4,10 @@
 //! - Names: never a predefined variable's (`CI`, `CI_*`, `GITLAB_*`), so whoever starts a
 //!   pipeline cannot make its jobs see another `GITLAB_USER_LOGIN` or `CI_COMMIT_REF_NAME`
 //!   ([`reserved`]; GitLab allows it unless "restrict pipeline variables" is set).
+//! - Which names, per repository ([`Policy`]): any, only those `.gitlab-ci.yml` declares
+//!   with a `description`, or none. Checked when a pipeline is created (every path goes
+//!   through `pipelines::create`) and again when a runner takes one of its jobs, so a
+//!   stricter setting also holds for pipelines started before it.
 //! - Secret values are encrypted at rest with the key of the CI/CD variables (an `enc`
 //!   entry, `value` empty) and decrypted only when a runner takes a job.
 //! - They are removed ([`purge`]) as soon as every job of the pipeline is finished, and
@@ -33,6 +37,109 @@ pub const FAILURE_REASON: &str = "secret_variables_purged";
 /// variable names.
 pub fn reserved(key: &str) -> bool {
     key == "CI" || key.starts_with("CI_") || key.starts_with("GITLAB_")
+}
+
+/// Which run variables a repository accepts (`repos.pipeline_variables`, *Settings →
+/// General*), like GitLab's "Minimum role to use pipeline variables": a variable can set
+/// `BASH_ENV`, `LD_PRELOAD`, `NODE_OPTIONS`, `GIT_*`… and run code before any of the
+/// repository's, in jobs that receive protected variables. No deny-list covers them all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Policy {
+    /// Any name but the predefined ones (as before this setting).
+    Any,
+    /// Only the top-level `.gitlab-ci.yml` variables with a `description` (those *Run
+    /// pipeline* offers), from the commit the pipeline runs; with `options`, one of them.
+    Declared,
+    /// None at all (GitLab's "No one allowed").
+    None,
+}
+
+impl Policy {
+    pub const ALL: [Policy; 3] = [Policy::Any, Policy::Declared, Policy::None];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::Declared => "declared",
+            Self::None => "none",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.as_str() == s)
+    }
+
+    /// Its choice in *Settings*.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Any => "Any variable (except predefined names)",
+            Self::Declared => "Only those .gitlab-ci.yml declares with a description",
+            Self::None => "None",
+        }
+    }
+}
+
+/// `failure_reason` of a job whose pipeline holds run variables the repository no longer
+/// accepts (its setting was made stricter after the pipeline started).
+pub const NOT_ACCEPTED_REASON: &str = "run_variables_not_accepted";
+
+/// Run variables the repository's [`Policy`] refuses: the answer (`400`, or the form's
+/// error) names the keys, never a value.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct NotAccepted(pub String);
+
+fn quoted<'a>(keys: impl IntoIterator<Item = &'a str>) -> String {
+    keys.into_iter().map(|k| format!("`{k}`")).collect::<Vec<_>>().join(", ")
+}
+
+/// Whether `policy` accepts the run variables `vars` (`(key, plain value)`) for a pipeline
+/// on `ref_name` whose `.gitlab-ci.yml`, at the commit it runs, is `yaml`.
+pub fn check<'a>(
+    policy: Policy,
+    yaml: &str,
+    ref_name: &str,
+    vars: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<(), NotAccepted> {
+    let vars: Vec<(&str, &str)> = vars.into_iter().collect();
+    if vars.is_empty() || policy == Policy::Any {
+        return Ok(());
+    }
+    let setting = "(Settings → General → Variables when starting a pipeline)";
+    if policy == Policy::None {
+        return Err(NotAccepted(format!(
+            "{}: this repository accepts no variables when a pipeline is started {setting}",
+            quoted(vars.iter().map(|(k, _)| *k))
+        )));
+    }
+    let file = crate::pipelines::CI_FILE;
+    let declared = rust_afariano_ci::form_variables(yaml).map_err(|e| {
+        NotAccepted(format!(
+            "this repository accepts only the variables its {file} declares, and that of `{ref_name}` cannot be \
+             read: {e}"
+        ))
+    })?;
+    let undeclared: Vec<&str> =
+        vars.iter().map(|(k, _)| *k).filter(|k| !declared.iter().any(|d| d.key == *k)).collect();
+    if !undeclared.is_empty() {
+        let offered: Vec<&str> = declared.iter().map(|d| d.key.as_str()).filter(|k| !reserved(k)).collect();
+        let offered = if offered.is_empty() { "none".to_string() } else { quoted(offered) };
+        return Err(NotAccepted(format!(
+            "{}: this repository accepts only the variables its {file} declares with a `description` on \
+             `{ref_name}` ({offered}) {setting}",
+            quoted(undeclared)
+        )));
+    }
+    // A choice among `options` is one of them: values written in the repository.
+    for (k, v) in &vars {
+        if let Some(d) = declared.iter().find(|d| d.key == *k && !d.options.is_empty())
+            && !d.options.iter().any(|o| o == v)
+        {
+            let options = quoted(d.options.iter().map(String::as_str));
+            return Err(NotAccepted(format!("`{k}` must be one of its `options` ({options}) {setting}")));
+        }
+    }
+    Ok(())
 }
 
 /// *Run pipeline* ticks *Secret* by default for these names (any case).
@@ -235,6 +342,8 @@ pub async fn encrypt_legacy<'e>(db: impl PgExecutor<'e> + Copy, cipher: &Cipher)
 
 #[cfg(test)]
 mod db_tests;
+#[cfg(test)]
+mod policy_db_tests;
 
 #[cfg(test)]
 mod tests {

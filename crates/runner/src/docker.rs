@@ -177,11 +177,15 @@ pub fn split_aliases(s: &str) -> Vec<String> {
     s.split(|c: char| c == ',' || c.is_whitespace()).filter(|a| !a.is_empty()).map(str::to_string).collect()
 }
 
-/// Environment names the `docker` CLI reads itself. Job variables with these
-/// names go through `--env-file`, so they cannot redirect our own CLI.
+/// Environment names the `docker` CLI reads itself, or the dynamic loader and the Go runtime
+/// read for it (`LD_PRELOAD` would load a library from a checkout into a process on this
+/// host, `GODEBUG` change how the CLI checks certificates). Job variables with these names go through `--env-file`, so they cannot redirect
+/// or change our own CLI.
 pub fn is_cli_reserved(key: &str) -> bool {
     key.starts_with("DOCKER_")
         || key.starts_with("BUILDX_")
+        || key.starts_with("LD_")
+        || key.starts_with("DYLD_")
         || matches!(
             key,
             "PATH"
@@ -199,6 +203,7 @@ pub fn is_cli_reserved(key: &str) -> bool {
                 | "all_proxy"
                 | "SSL_CERT_FILE"
                 | "SSL_CERT_DIR"
+                | "GODEBUG"
         )
 }
 
@@ -276,6 +281,22 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "DOCKER_HOST=tcp://docker:2376\n");
         // Values never appear in argv.
         assert!(!e.args.iter().any(|a| a.contains("multi")));
+    }
+
+    /// The loader's variables would load a library into our own CLI, on this host.
+    #[test]
+    fn loader_variables_never_reach_the_cli() {
+        for key in ["LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "DYLD_INSERT_LIBRARIES", "GODEBUG"] {
+            assert!(is_cli_reserved(key), "{key}");
+            let dir = tempfile::tempdir().unwrap();
+            let f = dir.path().join("env");
+            let e = env_args(&[(key.to_string(), "/builds/x/evil.so".to_string())], &f).unwrap();
+            assert!(e.cli_env.is_empty(), "{key}");
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), format!("{key}=/builds/x/evil.so\n"));
+        }
+        for key in ["GOOGLE_APPLICATION_CREDENTIALS", "LDAP_URL", "NODE_OPTIONS"] {
+            assert!(!is_cli_reserved(key), "{key}");
+        }
     }
 
     #[test]

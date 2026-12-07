@@ -205,6 +205,8 @@ pub struct RepoSettings {
     pub pipelines_on_push: bool,
     pub prevent_outdated_deploys: bool,
     pub list_shows_variables: bool,
+    pub pipeline_variables: crate::run_vars::Policy,
+    pub job_token_pipelines: bool,
 }
 
 impl RepoSettings {
@@ -216,6 +218,8 @@ impl RepoSettings {
             pipelines_on_push: repo.pipelines_on_push,
             prevent_outdated_deploys: repo.prevent_outdated_deploys,
             list_shows_variables: repo.list_shows_variables,
+            pipeline_variables: repo.variables_policy(),
+            job_token_pipelines: repo.job_token_pipelines,
         }
     }
 }
@@ -236,7 +240,8 @@ pub async fn update_repo(state: &AppState, repo: &Repo, s: RepoSettings) -> Chec
     }
     sqlx::query(
         "UPDATE repos SET description = $2, default_branch = $3, protected_branches = $4, pipelines_on_push = $5, \
-         prevent_outdated_deploys = $6, list_shows_variables = $7 WHERE id = $1",
+         prevent_outdated_deploys = $6, list_shows_variables = $7, pipeline_variables = $8, \
+         job_token_pipelines = $9 WHERE id = $1",
     )
     .bind(repo.id)
     .bind(s.description.trim())
@@ -245,8 +250,19 @@ pub async fn update_repo(state: &AppState, repo: &Repo, s: RepoSettings) -> Chec
     .bind(s.pipelines_on_push)
     .bind(s.prevent_outdated_deploys)
     .bind(s.list_shows_variables)
+    .bind(s.pipeline_variables.as_str())
+    .bind(s.job_token_pipelines)
     .execute(&state.db)
     .await?;
+    // Who may start pipelines, and with what: worth finding in the log when loosened.
+    if s.pipeline_variables.as_str() != repo.pipeline_variables || s.job_token_pipelines != repo.job_token_pipelines {
+        tracing::warn!(
+            repo = %repo.path(),
+            pipeline_variables = %format!("{} -> {}", repo.pipeline_variables, s.pipeline_variables.as_str()),
+            job_token_pipelines = %format!("{} -> {}", repo.job_token_pipelines, s.job_token_pipelines),
+            "pipeline start settings changed"
+        );
+    }
     Ok(Ok(()))
 }
 

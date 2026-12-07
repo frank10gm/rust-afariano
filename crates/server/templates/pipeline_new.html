@@ -37,6 +37,11 @@
   </div>
   {% endfor %}
   {% if !reserved_vars.is_empty() %}<p class="hint">Not offered here, because names starting with <code>CI_</code> or <code>GITLAB_</code> are predefined: {% for k in reserved_vars %}<code>{{ k }}</code> {% endfor %}(their <code>.gitlab-ci.yml</code> values apply).</p>{% endif %}
+  {% if policy == "none" %}
+  <p class="hint">This repository accepts no variables when a pipeline is started (<i>Settings → General</i>): the pipeline gets those of <code>.gitlab-ci.yml</code> and the project's CI/CD variables.</p>
+  {% else if policy == "declared" %}
+  <p class="hint">This repository accepts only the variables its <code>.gitlab-ci.yml</code> declares with a <code>description</code>{% if form_vars.is_empty() %}, and that of this branch or tag declares none{% else %}: those above{% endif %} (<i>Settings → General</i>). Tick <b>Secret</b> for a password or token (single line, 8 characters or more): it is stored encrypted, masked in job logs, never shown again, and removed when the pipeline finishes.</p>
+  {% else %}
   <div class="field">
     <span>{% if form_vars.is_empty() %}Variables{% else %}Other variables{% endif %}</span>
     <span class="hint">{% if form_vars.is_empty() %}They override project and YAML variables for this run only.{% else %}All of these override project and YAML variables for this run only. The ones above come from <code>.gitlab-ci.yml</code> (variables with a <code>description</code>).{% endif %} Tick <b>Secret</b> for a password or token (single line, 8 characters or more): it is stored encrypted, masked in job logs, never shown again, and removed when the pipeline finishes, so its jobs cannot be retried afterwards. Names starting with <code>CI_</code> or <code>GITLAB_</code> are predefined and cannot be set.</span>
@@ -48,6 +53,7 @@
     </div>
     {% endfor %}
   </div>
+  {% endif %}
   <div class="actions">
     <button class="btn confirm" type="submit">{% call ui::i("play") %}{% endcall %}Run pipeline</button>
     <a class="btn" href="/{{ nav.path }}/-/pipelines">Cancel</a>

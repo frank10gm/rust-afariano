@@ -4,6 +4,71 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- *Settings → General → Variables when starting a pipeline* (API `pipeline_variables`),
+  like GitLab's *Minimum role to use pipeline variables*: `any` (the default, as before),
+  `declared` (only the top-level `.gitlab-ci.yml` variables with a `description`, those
+  *Run pipeline* offers, read from the commit the pipeline runs; with `options`, one of
+  them) or `none`. A variable given when starting a pipeline can set `BASH_ENV`,
+  `LD_PRELOAD`, `NODE_OPTIONS`, `GIT_*`… and run code before any of the repository's, in
+  jobs that receive protected variables; no list of names covers them all. It holds in
+  *Run pipeline* (only the declared rows, or none), through the API, and for pipelines a
+  job starts with its `CI_JOB_TOKEN`: refused with `400` (or the form's error) naming the
+  keys, and nothing starts. A job of a pipeline started earlier with variables the setting
+  no longer accepts fails with `run_variables_not_accepted` instead of running.
+- *Settings → General → Jobs may start pipelines with their `CI_JOB_TOKEN`* (API
+  `job_token_pipelines`, on by default): off, such calls are refused (`403`), so code a job
+  runs (a dependency it installs) cannot start a pipeline that receives the protected
+  variables of its branch or tag, a tag included. The jobs of pipelines a job started
+  before it was turned off fail with `job_token_pipelines_disabled` instead of running.
+  Changes to either setting are logged with the old and new values.
+- `GIT_STRATEGY` (`fetch`, `clone`, `none`) and `GIT_DEPTH` (default 20, `0` for the whole
+  history) are documented, and tested.
+
+### Changed
+
+- The runner reuses a checkout only for the next job of the same project (the server's id
+  for it, so a repository deleted and made again under the same path is another) and the
+  same protection (whether its branch or tag is protected, as the server says, not
+  `CI_COMMIT_REF_PROTECTED`, which `.gitlab-ci.yml` can set): any other job, with
+  `GIT_STRATEGY: none` too, starts from an empty project directory, so what an
+  unprotected branch's job left never reaches a protected job, nor the other way round.
+  It notes whose a checkout is outside every checkout and container
+  (`<builds>/checkouts/`), before the job's code runs.
+- A reused checkout keeps only the pack files the runner's own fetch wrote in `.git`, if
+  still unchanged (length and SHA-256), and the refs and shallow list it noted; git
+  writes everything else again (files, index, config, hooks, `info/`, loose objects,
+  alternates, replace refs, commit-graph). A job could hide a change to a tracked file
+  from the next job's checkout (`git update-index --skip-worktree`), plant objects under
+  the name of the next commit, or leave files inside a submodule's directory, where `git
+  clean` does not look; none of it reaches the next job any more. A pack changed by a job
+  (a FIFO or a huge sparse file in its place included) is noticed and everything is
+  fetched again. Fetches keep every object in a pack.
+- `exec-local --dir` runs only jobs with `GIT_STRATEGY: none`, as its help says: a
+  checkout would replace the directory's `.git`.
+- The runner's own `git` (which runs on the runner's host) no longer sees the job's
+  variables, except `GIT_LFS_SKIP_SMUDGE`: one like `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_0`
+  (a smudge filter), `GIT_EXEC_PATH` or `LD_PRELOAD` could run a program on the host,
+  outside the job's container. Job variables named `LD_*`, `DYLD_*` or `GODEBUG` reach
+  the job's containers through `--env-file`, never the environment of the runner's
+  `docker` command.
+
+### Upgrading
+
+Migration 10 adds the columns `repos.pipeline_variables` (default `any`) and
+`repos.job_token_pipelines` (default true): repositories behave as before until a maintainer
+changes them. Upgrade the runners too for the checkout changes: older runners keep reusing
+checkouts as before (they ignore the server's new `ref_protected` and `project_id` fields), and a new runner
+talking to an older server never reuses one (it does not know which refs are protected).
+The first job of each project and slot after upgrading a runner starts from an empty
+project directory. To roll back the server to 0.10.0:
+`ALTER TABLE repos DROP COLUMN pipeline_variables, DROP COLUMN job_token_pipelines;
+DELETE FROM _sqlx_migrations WHERE version = 10;`. A rolled-back runner leaves
+`<builds>/checkouts` unused; remove it.
+
 ## [0.10.0] - 2026-12-05
 
 ### Added
@@ -399,7 +464,7 @@ First public release.
   clones of a 216 MB repository at once.
 - Container image, `docker-compose.yml`, and prebuilt runner binaries.
 
-[Unreleased]: https://github.com/frank10gm/rust-afariano/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/frank10gm/rust-afariano/compare/v0.10.0...HEAD
 [0.10.0]: https://github.com/frank10gm/rust-afariano/releases/tag/v0.10.0
 [0.9.0]: https://github.com/frank10gm/rust-afariano/releases/tag/v0.9.0
 [0.8.0]: https://github.com/frank10gm/rust-afariano/releases/tag/v0.8.0

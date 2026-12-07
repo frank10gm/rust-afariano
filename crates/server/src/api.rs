@@ -35,6 +35,8 @@ fn repo_json(state: &AppState, repo: &Repo, role: Role) -> Value {
         "pipelines_on_push": repo.pipelines_on_push,
         "prevent_outdated_deploys": repo.prevent_outdated_deploys,
         "list_shows_variables": repo.list_shows_variables,
+        "pipeline_variables": repo.variables_policy().as_str(),
+        "job_token_pipelines": repo.job_token_pipelines,
         "mirror_url": repo.mirror_url,
         "role": role.as_str(),
         "web_url": format!("{}/{path}", cfg.public_url),
@@ -116,6 +118,9 @@ pub struct RepoPatch {
     pipelines_on_push: Option<bool>,
     prevent_outdated_deploys: Option<bool>,
     list_shows_variables: Option<bool>,
+    /// `any`, `declared` or `none`.
+    pipeline_variables: Option<String>,
+    job_token_pipelines: Option<bool>,
 }
 
 /// `PATCH /api/v1/repos/{ns}/{name}` — changes only the fields given (maintain).
@@ -144,6 +149,13 @@ pub async fn patch_repo(
     }
     if let Some(v) = b.list_shows_variables {
         s.list_shows_variables = v;
+    }
+    if let Some(v) = b.pipeline_variables {
+        s.pipeline_variables = crate::run_vars::Policy::parse(&v)
+            .ok_or_else(|| bad("`pipeline_variables` must be `any`, `declared` or `none`"))?;
+    }
+    if let Some(v) = b.job_token_pipelines {
+        s.job_token_pipelines = v;
     }
     ops::update_repo(&state, &repo, s).await?.map_err(bad)?;
     tracing::info!(repo = %repo.path(), by = %user.email, "repository settings changed");

@@ -9,7 +9,7 @@
 {% if !notice.is_empty() %}<div class="alert ok">{% call ui::icon("success") %}{% endcall %}<div>{{ notice }}</div></div>{% endif %}
 
 <section class="settings-section">
-  <header><h2>General</h2><p>Description, default branch, and which branches count as protected.</p></header>
+  <header><h2>General</h2><p>Description, default branch, which branches count as protected, and how pipelines may be started.</p></header>
   <form class="stack" method="post" action="/{{ nav.path }}/-/settings">
     <label class="field"><span>Description</span><input type="text" name="description" value="{{ repo.description }}"></label>
     <div class="row2">
@@ -28,6 +28,11 @@
       <span>Prevent outdated deployment jobs<span class="hint">A job with an <code>environment</code> does not run when a newer pipeline already deployed there. Retrying an old deployment job still works, to roll back on purpose.</span></span></label>
     <label class="check"><input type="checkbox" name="list_shows_variables" value="1"{% if repo.list_shows_variables %} checked{% endif %}>
       <span>Show variables in the pipeline list<span class="hint">Each row shows the variables the run was started with in place of the commit title, to everyone who can read the repository. Values marked <b>Secret</b> show as ••••••, and so do all values of pipelines started before this option existed. Pipelines started without variables keep the commit title.</span></span></label>
+    <label class="field"><span>Variables when starting a pipeline</span>
+      <select name="pipeline_variables">{% for (value, label, selected) in variable_policies %}<option value="{{ value }}"{% if *selected %} selected{% endif %}>{{ label }}</option>{% endfor %}</select>
+      <span class="hint">In <b>Run pipeline</b>, through the API, and when a job starts a pipeline with its <code>CI_JOB_TOKEN</code>. A variable given there can run code before any of the repository's (<code>BASH_ENV</code>, <code>LD_PRELOAD</code>, <code>NODE_OPTIONS</code>, <code>GIT_*</code>…), also in jobs that receive protected variables. <i>Only those declared</i> accepts the top-level <code>variables</code> of the commit's <code>.gitlab-ci.yml</code> that have a <code>description</code> (with <code>options</code>, one of them). Jobs of pipelines started earlier with variables no longer accepted fail instead of running.</span></label>
+    <label class="check"><input type="checkbox" name="job_token_pipelines" value="1"{% if repo.job_token_pipelines %} checked{% endif %}>
+      <span>Jobs may start pipelines with their <code>CI_JOB_TOKEN</code><span class="hint">On their own branch or tag only. Off: such calls are refused (403), so code a job runs (a dependency it installs, say) cannot start a pipeline that receives the protected variables of its branch or tag.</span></span></label>
     <div><button class="btn confirm" type="submit">Save changes</button></div>
   </form>
 </section>

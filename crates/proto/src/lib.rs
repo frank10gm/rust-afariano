@@ -115,6 +115,17 @@ pub struct GitSpec {
     pub depth: u32,
     /// `GIT_STRATEGY`: `fetch` (default), `clone` or `none`.
     pub strategy: String,
+    /// Whether `ref_name` is protected (receives protected variables), as the server
+    /// decides it: unlike `CI_COMMIT_REF_PROTECTED`, no job variable can change it. A runner
+    /// reuses a checkout only for a job of the same project and the same protection.
+    /// `None` from older servers: never reused. Older runners ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_protected: Option<bool>,
+    /// The repository's id on the server. A repository deleted and made again under the same
+    /// path gets another, so its jobs never reuse the old one's checkout. `None` from older
+    /// servers, like `ref_protected`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,6 +281,8 @@ mod tests {
                 ref_is_tag: false,
                 depth: 20,
                 strategy: "fetch".into(),
+                ref_protected: None,
+                project_id: None,
             },
             image: None,
             services: Vec::new(),

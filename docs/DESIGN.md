@@ -43,7 +43,9 @@ Git hosting + CI pipelines, nothing else. Target: the server stays under
   POSTs must carry our own `Origin` (or `Referer`).
 - git over HTTPS: basic auth, password = personal access token (`rfp_…`), or job
   token (`rfj_…`, user `rust-afariano-ci`, read-only, only the job's repo, only
-  while it runs). Without valid credentials every repository path answers 401.
+  while it runs). With the API, a job token also starts pipelines on its own ref, unless
+  the repository's `job_token_pipelines` is off (`403`; the jobs of pipelines started
+  that way before it was turned off fail when a runner would take them). Without valid credentials every repository path answers 401.
 - git over SSH: public keys added in the UI. Disabled accounts lose web, token and
   SSH access at once.
 - Repository access: `repo_members (repo_id, user_id, role)` with `read` < `write` <
@@ -153,6 +155,21 @@ Variables given when a pipeline is started (*Run pipeline*, `POST …/pipelines`
 personal or job token) are checked by `web::clean_vars` and stored with the pipeline in
 `pipelines.variables` (JSONB, one `{key, value, secret?, enc?, purged?}` per variable).
 
+- Which names, per repository (`repos.pipeline_variables`, migration 10,
+  `run_vars::Policy`): `any` (default), `declared` or `none`, like GitLab's "Minimum role
+  to use pipeline variables" (including "No one allowed"). `declared` is
+  `rust_afariano_ci::form_variables` of the `.gitlab-ci.yml` at the commit the pipeline
+  runs (top-level variables with a `description`, those *Run pipeline* offers; with
+  `options`, the value must be one of them). `pipelines::create` checks it
+  (`run_vars::check`) before anything else, so every path (web, API, job token) is
+  covered and nothing is created when it refuses (`Created::NotAccepted`: `400` naming
+  the keys, never values, or the form's error). `job_spec` checks it again when a runner
+  takes a job (`run_vars::NotAccepted`, failure reason `run_variables_not_accepted`, a log
+  note): a setting made stricter holds for pipelines started before. Why not a deny-list:
+  `BASH_ENV`, `ENV`, `LD_PRELOAD`, `LD_AUDIT`, `NODE_OPTIONS`, `PYTHONSTARTUP`,
+  `PERL5OPT`, `JAVA_TOOL_OPTIONS`, `GIT_*`, `TF_CLI_ARGS`, `npm_config_*`… all run code
+  before or inside the repository's, and the list never ends. *Run pipeline* shows free
+  rows only with `any`, and no rows with `none`.
 - Names: `valid_var_key`, and never `CI`, `CI_*` or `GITLAB_*` (`run_vars::reserved`,
   case-sensitive): `400`, or the form's error. GitLab allows overriding predefined
   variables unless "restrict pipeline variables" is set; here run variables always come
@@ -349,6 +366,54 @@ and the outcome of the last sync, webhook call and status update.
 - `register --url --token` (verifies and writes config), `run`, `install`
   (launchd LaunchAgent on macOS so Docker Desktop's socket is reachable; systemd
   unit on Linux), `uninstall`.
+- Checkouts (`git.rs`): one per project per slot, `<builds>/<slot>/<project>`, reused by
+  the next job of that project (`GIT_STRATEGY: fetch`, the default), as in GitLab. Jobs
+  write to it (docker jobs as root), so the runner trusts only what it noted itself, in a
+  record outside every checkout and container (`<builds>/checkouts/<slot>/<sha256 of the
+  project path>.json`, mode 0600 in a 0700 directory), written once the checkout is done
+  and removed when the next one starts (a crash leaves none):
+  - Owner: project path, clone URL, `GitSpec::project_id` (the repository's id: one
+    deleted and made again under the same path is another project; not `CI_PROJECT_ID`,
+    which a YAML variable could override) and `GitSpec::ref_protected`, which the server
+    sets from the repository's protected branches (tags are protected). Not
+    `CI_COMMIT_REF_PROTECTED`: `.gitlab-ci.yml` variables override predefined ones, so an
+    unprotected branch could claim to be protected. Another owner, no record, or a server
+    that does not send the fields (before 0.11.0): the project directory is removed first,
+    for every strategy (`none` included), so no file passes between protected and
+    unprotected jobs either way.
+  - Kept: the `objects/pack` files (`pack-*.pack|idx|rev`) with their length and SHA-256,
+    the refs under `refs/remotes/origin/` and `refs/tags/`, and `.git/shallow`, listed
+    right after the runner's checkout. On reuse, the project directory loses everything
+    but those packs: its files (checkout writes them all again anyway, with no index; this
+    also takes what a job left inside a submodule's directory, where `clean` does not
+    look) and, in `.git`, loose objects, index, config, hooks, `info/`,
+    `objects/info/alternates`, `refs/replace`, commit-graph, multi-pack index… The packs
+    are checked again: a regular file (`lstat`, then opened `O_NOFOLLOW | O_NONBLOCK` so a
+    FIFO cannot block the runner, same inode), of the recorded length (a huge sparse file
+    is not read), then hashed up to that length. One changed or missing: `.git` is
+    removed and everything fetched again, with a warning. `git init` makes the rest, the
+    refs come back through `update-ref --stdin` (which checks the objects exist) and the
+    shallow list is written back. Fetches use `fetch.unpackLimit=1` so every object is in
+    a pack, and `gc.autoDetach=false` so housekeeping ends before the list is made. Then
+    the usual fetch, `checkout -f --detach` (a new index: no `skip-worktree` or
+    `assume-unchanged` entry survives) and `clean -ffdx`. A reused checkout that fails to
+    fetch or check out is tried once more from an empty `.git`.
+  - Why not something lighter: deleting the index alone leaves the object store, and git
+    reads objects without checking their names (a loose object planted under the next
+    commit's id is believed, and `fetch` then skips it as present; a pack can be rewritten
+    the same way by root in the container). Hashing the packs costs about as much as
+    reading them once; `git fsck` would cost more and still leave refs, shallow and
+    commit-graph to clean.
+  - `GIT_STRATEGY: clone` removes the project directory and fetches into an empty one;
+    `none` leaves it as the last job of the same owner left it (GitLab's semantics), or
+    empty. `GIT_DEPTH` (default 20, `0` = all history, `--unshallow` over a shallow
+    checkout) applies to every fetch.
+  - The runner's git runs on the host: it sees no job variable but `GIT_LFS_SKIP_SMUDGE`
+    (`GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`, `GIT_EXEC_PATH`, `LD_PRELOAD` would run
+    a program there), and runs with hooks, fsmonitor and credential helpers off.
+  - `exec-local --dir` keeps no record and runs only with `GIT_STRATEGY: none`: the
+    directory is the caller's, and a checkout would replace its `.git` (unpushed commits,
+    stashes).
 - Job steps: prepare build dir → git fetch/checkout at SHA (host git, job token)
   → download and extract the dependencies' artifacts → (docker) network + services +
   wait for service ports → job container (image entrypoint kept unless overridden)
@@ -386,12 +451,23 @@ and the outcome of the last sync, webhook call and status update.
   - `.git` is off limits: an entry with a `.git` component (any case) is refused when
     extracting and skipped when collecting, so an archive cannot plant hooks or config
     for the next git command. Git itself runs with `core.hooksPath=/dev/null` and
-    `core.fsmonitor=false`, and a reused checkout gets a fresh `.git/config` (no hooks,
-    no `commondir`; a `.git` that is not a plain directory is removed and cloned again).
+    `core.fsmonitor=false`, and a reused checkout keeps nothing of `.git` but the packs
+    the runner fetched (see *Checkouts* above; a `.git` that is not a plain directory is
+    removed and cloned again).
   - What extraction created (files and links, not directories) is removed after the job,
     once its containers are gone, so a plan does not stay in the builds directory for
     the next job of the same project on that runner.
-- Script: `set -e`, each line echoed green as `$ cmd` like GitLab.
+- Script: `set -e`, each line echoed green as `$ cmd` like GitLab. In docker jobs it runs
+  as `exec /bin/bash "$0"` when the image has bash (`script::DETECT_SHELL`), without `-p`,
+  like GitLab's runner: `-p` would ignore `BASH_ENV`, `ENV`, exported functions and
+  `SHELLOPTS` from the environment, but images set `ENV BASH_ENV=…` to make tools work in
+  non-interactive shells (nvm's Docker instructions do), and it would close one way among
+  many (`LD_PRELOAD`, `NODE_OPTIONS`…): `pipeline_variables` is what keeps run variables
+  out.
+- Docker CLI environment: job variables reach containers as `-e KEY` with the value in the
+  `docker` command's environment (never in argv), except names the CLI, the dynamic loader
+  or the Go runtime read (`DOCKER_*`, `BUILDX_*`, `LD_*`, `DYLD_*`, `GODEBUG`, proxies,
+  `PATH`, `HOME`…), which go through a private `--env-file`.
 - Docker: per-job network `rust-afariano-job-<id>`; services get the job's variables,
   aliases from the image name (`docker:29-dind` → `docker`;
   `reg.io/a/b:1` → `reg.io__a__b` and `reg.io-a-b`) plus `alias`; config

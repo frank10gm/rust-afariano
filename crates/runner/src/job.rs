@@ -70,7 +70,7 @@ pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     write_file(path, data, 0o600)
 }
 
-fn create_dir(path: &Path, mode: u32) -> Result<()> {
+pub(crate) fn create_dir(path: &Path, mode: u32) -> Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -244,6 +244,7 @@ async fn run_steps(
     let exec = ctx.cfg.executor;
     let builds_root = ctx.cfg.builds_dir();
     let slot_dir = builds_root.join(ctx.slot.to_string());
+    let local = local_dir.is_some();
     let project_host = match local_dir {
         Some(d) => std::fs::canonicalize(&d).with_context(|| format!("--dir {}", d.display()))?,
         None => slot_dir.join(&spec.project_path),
@@ -323,8 +324,9 @@ async fn run_steps(
     }
 
     log.step("Getting source from Git repository");
-    std::fs::create_dir_all(&paths.project_host)?;
-    match git::checkout(spec, &paths.project_host, tmp, &plain, log, stopper).await? {
+    // Whose the slot's checkout of this project is, noted outside it (not for `--dir`).
+    let record = (!local).then(|| git::record_path(&builds_root, ctx.slot, &spec.project_path));
+    match git::checkout(spec, &paths.project_host, tmp, &plain, log, stopper, record.as_deref()).await? {
         Checkout::Done => {}
         Checkout::Stopped(stop) => return Ok(stopped(stop)),
     }

@@ -38,7 +38,10 @@ whole service had to fit in 200 MB. It now runs there, next to other apps.
 - **Proper secrets.** CI/CD variables can be file, protected, masked and
   environment-scoped, like GitLab's, and are encrypted at rest (AES-256-GCM). So is a
   token someone types when starting a pipeline (a *Secret* run variable), which is
-  also removed as soon as the pipeline is done with it.
+  also removed as soon as the pipeline is done with it. A repository can accept only
+  the run variables its `.gitlab-ci.yml` declares, or none, and keep jobs from starting
+  pipelines; runners never hand one job's leftovers in a checkout to a job of a
+  protected branch.
 - **Approvals that name people.** Protected environments: only the accounts you list
   can run or retry a deployment to `production` (being an administrator is not enough),
   and the job knows who ran it (`GITLAB_USER_*`), like GitLab's protected environments
@@ -165,6 +168,7 @@ silently doing something else.
 | `variables` with `description` / `options`: prefilled on *Run pipeline*, with a *Secret* box | |
 | `when: on_success / on_failure / always / manual / never` | |
 | `allow_failure`, `timeout`, `tags` | `retry` and `interruptible` are accepted but have no effect yet |
+| `GIT_STRATEGY` (`fetch`, `clone`, `none`), `GIT_DEPTH` (default 20, `0` for all history) | `GIT_STRATEGY: empty`, `GIT_CHECKOUT`, `GIT_CLEAN_FLAGS`, `GIT_SUBMODULE_STRATEGY` |
 | `environment` (name, url), `resource_group`, GitLab's *Prevent outdated deployment jobs* | |
 | Protected environments: deployers per environment name or `*` pattern | Approval rules, deployment tiers, groups as deployers |
 | Predefined `CI_*` variables, `CI_JOB_TOKEN`, `CI_REPOSITORY_URL`, `CI_JOB_MANUAL` | |
@@ -178,11 +182,24 @@ Rule expressions support `==`, `!=`, `=~`, `!~`, `&&`, `||`, `!`, parentheses,
 Run variables (given in *Run pipeline*, through the API, or by a job with its
 `CI_JOB_TOKEN`) differ from GitLab's:
 
+- **Which ones, per repository.** *Settings → General → Variables when starting a
+  pipeline* (API `pipeline_variables`), like GitLab's *Minimum role to use pipeline
+  variables*: *any* (the default), *only those declared* (the top-level
+  `.gitlab-ci.yml` variables with a `description`, those *Run pipeline* offers, from the
+  commit the pipeline runs; with `options`, one of them) or *none*. Others are refused
+  (`400`, or an error in the form) on every path, a job's token included. A run variable
+  can set `BASH_ENV`, `LD_PRELOAD`, `NODE_OPTIONS` or `GIT_*` and run code before any of
+  the repository's, in jobs that receive protected variables: for repositories whose
+  protected branches hold credentials, choose *only those declared*. Jobs of pipelines
+  started earlier with variables the setting no longer accepts fail
+  (`run_variables_not_accepted`) instead of running. *Jobs may start pipelines with their
+  `CI_JOB_TOKEN`* (API `job_token_pipelines`, on by default) can be turned off too
+  (`403`; jobs of pipelines a job started earlier then fail instead of running).
 - **Predefined variables cannot be overridden.** A run variable named `CI`, `CI_…` or
   `GITLAB_…` is refused (`400`, or an error in the form). GitLab lets whoever may run a
   pipeline override them unless *restrict pipeline variables* is set (which refuses
-  every run variable); here these names are always refused, and only these. So whoever
-  starts a pipeline cannot change the `GITLAB_USER_*` a job someone else plays will see.
+  every run variable); here these names are always refused, whatever the setting
+  above. So whoever starts a pipeline cannot change the `GITLAB_USER_*` a job someone else plays will see.
   Project CI/CD variables (maintainers only) and `.gitlab-ci.yml` variables can still
   set them, as in GitLab. `.gitlab-ci.yml` variables with such names are not offered
   on *Run pipeline*.
@@ -196,6 +213,15 @@ Run variables (given in *Run pipeline*, through the API, or by a job with its
   variable, the `.gitlab-ci.yml` ones included (no new YAML keyword), ticked for names
   ending in `_TOKEN`, `_PASSWORD`, `_SECRET` or `_KEY` (except a choice among
   `options`, whose values are in the repository).
+
+Checkouts differ from GitLab's on purpose: a runner reuses a project's checkout
+(`GIT_STRATEGY: fetch`) only for the next job of the same project whose branch or tag
+has the same protection; any other job, with `GIT_STRATEGY: none` too, gets an empty
+project directory. A reused checkout keeps only the pack files the runner fetched itself,
+checked unchanged; the rest (files, index, config, hooks, loose objects…) is written
+again, so nothing a job leaves there changes what the next job checks out. The runner's own `git`
+sees no job variable but `GIT_LFS_SKIP_SMUDGE`. Details in
+[docs/DESIGN.md](docs/DESIGN.md#runner).
 
 Artifacts work as in GitLab, with a few differences listed in
 [docs/DESIGN.md](docs/DESIGN.md#artifacts): archives are gzip-compressed tar files
