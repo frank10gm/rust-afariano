@@ -33,10 +33,29 @@ const EXTRA_CA_PRELUDE: &str = "update-ca-certificates >/dev/null 2>&1 || \
 cat /usr/local/share/ca-certificates/rust-afariano-extra-ca.crt >> /etc/ssl/certs/ca-certificates.crt 2>/dev/null || true
 ";
 
-/// Job script for `commands`, with the extra-CA prelude when the job needs it.
-fn job_script(commands: &[String], project_dir: &str, extra_ca: bool) -> String {
-    let body = script::generate(commands, project_dir);
-    if extra_ca { format!("{EXTRA_CA_PRELUDE}{body}") } else { body }
+/// First line of a docker job's main script: reads every directory of the project once.
+/// Docker Desktop's file sharing (macOS, virtiofs; seen with 4.100 and 4.102) can go on
+/// serving a directory entry from before the runner checked out again: after a job that
+/// ran `pnpm install`, the next job's container found `scripts/` and `.gitlab/`, which the
+/// checkout had deleted and written again, missing (`No such file or directory`) for as
+/// long as one waited, while `apps/` was fine. Listing a directory makes the VM look again.
+/// Quiet, and never fails the job (an image without `find`).
+fn refresh_prelude(project_dir: &str) -> String {
+    format!("find {} -xdev >/dev/null 2>&1 || true\n", script::shell_quote(project_dir))
+}
+
+/// Job script for `commands`, with the extra-CA prelude when the job needs it and, with
+/// `refresh`, [`refresh_prelude`].
+fn job_script(commands: &[String], project_dir: &str, extra_ca: bool, refresh: bool) -> String {
+    let mut s = String::new();
+    if refresh {
+        s.push_str(&refresh_prelude(project_dir));
+    }
+    if extra_ca {
+        s.push_str(EXTRA_CA_PRELUDE);
+    }
+    s.push_str(&script::generate(commands, project_dir));
+    s
 }
 
 /// What the runner knows about itself.
@@ -308,9 +327,14 @@ async fn run_steps(
     }
 
     let main: Vec<String> = spec.before_script.iter().chain(spec.script.iter()).cloned().collect();
-    write_file(&tmp.join("script.sh"), job_script(&main, &paths.project, extra_ca).as_bytes(), 0o644)?;
+    // The host's checkout (and artifacts) changed the project directory since a container
+    // last looked: refresh before the job's commands. after_script follows with nothing
+    // changed by the host in between.
+    let refresh = exec == Executor::Docker;
+    write_file(&tmp.join("script.sh"), job_script(&main, &paths.project, extra_ca, refresh).as_bytes(), 0o644)?;
     if !spec.after_script.is_empty() {
-        write_file(&tmp.join("after.sh"), job_script(&spec.after_script, &paths.project, extra_ca).as_bytes(), 0o644)?;
+        let after = job_script(&spec.after_script, &paths.project, extra_ca, false);
+        write_file(&tmp.join("after.sh"), after.as_bytes(), 0o644)?;
     }
 
     // Docker: start pulling and services before the checkout? GitLab pulls
@@ -761,9 +785,9 @@ mod tests {
     #[test]
     fn extra_ca_prelude_never_fails_the_job() {
         let cmds = vec!["echo ran".to_string()];
-        let plain = job_script(&cmds, "/", false);
+        let plain = job_script(&cmds, "/", false, false);
         assert!(!plain.contains("update-ca-certificates"));
-        let with_ca = job_script(&cmds, "/", true);
+        let with_ca = job_script(&cmds, "/", true, false);
         assert!(with_ca.starts_with("update-ca-certificates"));
         assert!(with_ca.contains(EXTRA_CA_PATH));
         // Here neither update-ca-certificates nor a writable system bundle exist
@@ -771,5 +795,25 @@ mod tests {
         let out = std::process::Command::new("sh").arg("-c").arg(&with_ca).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         assert!(String::from_utf8_lossy(&out.stdout).contains("ran"));
+    }
+
+    #[test]
+    fn refresh_prelude_lists_the_project_quietly_first() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("it's here/scripts")).unwrap();
+        let project = dir.path().join("it's here").display().to_string();
+        let cmds = vec!["echo ran".to_string()];
+        assert!(!job_script(&cmds, &project, true, false).contains("find "));
+        let script = job_script(&cmds, &project, true, true);
+        assert!(script.starts_with(&format!("find {} -xdev", script::shell_quote(&project))), "{script}");
+        assert!(script.find("find ").unwrap() < script.find("update-ca-certificates").unwrap());
+        let out = std::process::Command::new("sh").arg("-c").arg(&script).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).lines().last(), Some("ran"), "find printed nothing");
+        // A missing directory (or no `find`) does not stop the job before `cd` reports it.
+        let gone = job_script(&cmds, "/nonexistent/project", false, true);
+        let out = std::process::Command::new("sh").arg("-c").arg(&gone).output().unwrap();
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("find"), "{}", String::from_utf8_lossy(&out.stderr));
     }
 }

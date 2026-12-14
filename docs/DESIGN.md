@@ -417,7 +417,9 @@ and the outcome of the last sync, webhook call and status update.
 - Job steps: prepare build dir → git fetch/checkout at SHA (host git, job token)
   → download and extract the dependencies' artifacts → (docker) network + services +
   wait for service ports → job container (image entrypoint kept unless overridden)
-  running `sh -c`-style generated script from a mounted file, stdin `/dev/null` →
+  running `sh -c`-style generated script from a mounted file, stdin `/dev/null`; the
+  script first lists the project directory (`find -xdev`, quiet), because Docker
+  Desktop's file sharing can serve entries from before the checkout otherwise →
   `after_script` → (docker) remove the job's containers, then collect, archive and
   upload artifacts as `artifacts:when` asks (never for a canceled job) → cleanup.
 - Artifacts on the runner (`artifacts.rs`, `artifacts/tarball.rs`, `artifacts/glob.rs`):

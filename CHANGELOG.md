@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Docker jobs on macOS (Docker Desktop's file sharing) could not open files of a reused
+  checkout: since 0.11.0 the runner writes every file and directory of the checkout again,
+  and after a job that ran `pnpm install` Docker Desktop went on serving the next job's
+  container top-level directories from before (`scripts/deploy.sh: No such file or
+  directory`, for as long as one waited). The script of every docker job now starts by
+  reading the project directory once (`find <project> -xdev`, quiet, never failing the
+  job), which makes the VM look again. It costs a directory listing of the checkout.
+
 ## [0.11.0] - 2026-12-07
 
 ### Added
